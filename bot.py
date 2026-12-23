@@ -1,6 +1,7 @@
 import os, re, time, html, json, random, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urljoin
+from datetime import date, datetime, timedelta, timezone
 import requests, feedparser, psycopg
 from bs4 import BeautifulSoup
 
@@ -93,9 +94,50 @@ def mark(link):
 
 memory_notes, quizzes, asked = {}, {}, set()
 
+IST = timezone(timedelta(hours=5, minutes=30))
+memory_dates = {}
+
+def today():
+    return datetime.now(IST).date()
+
+def send_range(chat, start, end, skip=0):
+    if DB:
+        with psycopg.connect(DB) as c:
+            rows = c.execute(
+                "SELECT link, note FROM notes WHERE (added AT TIME ZONE 'Asia/Kolkata')::date "
+                "BETWEEN %s AND %s ORDER BY added, link", (start, end)).fetchall()
+    else:
+        rows = [(l, n) for l, n in memory_notes.items() if start <= memory_dates[l] <= end]
+    if not rows:
+        return tg("sendMessage", chat_id=chat, text=f"No saved notes from {start} to {end}.")
+    for link, note in rows[skip:skip + 10]:
+        tg("sendMessage", chat_id=chat, text=f"{note[:3500]}\n\n{link}",
+           link_preview_options={"is_disabled": True})
+        time.sleep(3)
+    done = min(skip + 10, len(rows))
+    extra = {}
+    if done < len(rows):
+        extra["reply_markup"] = {"inline_keyboard": [[
+            {"text": "More ▶", "callback_data": f"m:{start}:{end}:{done}"}]]}
+    tg("sendMessage", chat_id=chat, text=f"Showing {done} of {len(rows)} notes.", **extra)
+
+def range_command(chat, text):
+    parts = text.split()[1:]
+    if not parts:
+        buttons = [[{"text": t, "callback_data": f"r:{d}"}
+                    for t, d in (("Today", 1), ("7 days", 7), ("30 days", 30))]]
+        return tg("sendMessage", chat_id=chat,
+                  text="Pick a period, or type: /range 01-12-2026 20-12-2026",
+                  reply_markup={"inline_keyboard": buttons})
+    try:
+        start, end = (datetime.strptime(p, "%d-%m-%Y").date() for p in parts)
+    except ValueError:
+        return tg("sendMessage", chat_id=chat, text="Use: /range 01-12-2026 20-12-2026")
+    send_range(chat, min(start, end), max(start, end))
+
 def save_note(link, note):
     if DB: db("INSERT INTO notes (link, note) VALUES (%s,%s) ON CONFLICT DO NOTHING", (link, note))
-    else: memory_notes[link] = note
+    else: memory_notes[link], memory_dates[link] = note, today()
 
 def pick_note():
     if DB:
@@ -134,6 +176,12 @@ def answer(cb):
     chat = str(cb["message"]["chat"]["id"])
     if chat != CHAT_ID: return
     if cb["data"] == "next": return ask(chat)
+    if cb["data"].startswith("r:"):
+        days = int(cb["data"][2:])
+        return send_range(chat, today() - timedelta(days=days - 1), today())
+    if cb["data"].startswith("m:"):
+        _, start, end, skip = cb["data"].split(":")
+        return send_range(chat, date.fromisoformat(start), date.fromisoformat(end), int(skip))
     _, qid, choice = cb["data"].split(":")
     quiz = quizzes.pop(qid, None)
     if not quiz:
@@ -150,22 +198,33 @@ def answer(cb):
 
 def run():
     if not lock.acquire(blocking=False):
-        return 0
-    sent = done = 0
+        return "A fetch is already running."
+    sent = done = old = skipped = empty = 0
+    counts, errors = [], []
     try:
         items = []
         for source in (pib, cmo, mea):
-            try: items.append(list(source()))
-            except Exception as e: print(source.__name__, "failed:", e, flush=True)
+            try:
+                got = list(source())
+                items.append(got)
+                counts.append(f"{source.__name__}: {len(got)}")
+            except Exception as e:
+                counts.append(f"{source.__name__}: failed")
+                errors.append(f"{source.__name__}: {e}")
+                print(source.__name__, "failed:", e, flush=True)
         # take turns between sources so PIB doesn't use up the whole limit
         queue = [group[i] for i in range(50) for group in items if i < len(group)]
         for label, title, link in queue:
             if done >= MAX_ITEMS: break
             try:
-                if seen(link): continue
+                if seen(link):
+                    old += 1
+                    continue
                 done += 1
                 text = title if "headline" in label else article(link)
-                if len(text) < 30: continue
+                if len(text) < 30:
+                    empty += 1
+                    continue
                 note = title if "headline" in label else summarize(text)
                 if note.upper() != "SKIP":
                     msg = f"<b>{html.escape(label)}</b>\n{html.escape(note[:3500])}\n\n<a href=\"{html.escape(link)}\">Source</a>"
@@ -173,13 +232,20 @@ def run():
                        link_preview_options={"is_disabled": True})
                     sent += 1
                     if "headline" not in label: save_note(link, note)
+                else:
+                    skipped += 1
                 mark(link)
                 time.sleep(6)  # stay under free-tier rate limits
             except Exception as e:
+                errors.append(str(e).replace(TOKEN, "***"))
                 print("item failed:", link, str(e).replace(TOKEN, "***"), flush=True)
     finally:
         lock.release()
-    return sent
+    report = (f"Sent: {sent}\nFound: {', '.join(counts)}\nAlready seen: {old}\n"
+              f"Skipped as not exam-relevant: {skipped}\nNo article text: {empty}\nErrors: {len(errors)}")
+    if errors: report += "\nFirst error: " + errors[0][:500]
+    print(report, flush=True)
+    return report
 
 def scheduler():
     while True:
@@ -209,9 +275,11 @@ def commands():
                     tg("sendMessage", chat_id=chat, text=chat)
                 elif text.startswith("/mcq") and chat == CHAT_ID:
                     ask(chat)
+                elif text.startswith("/range") and chat == CHAT_ID:
+                    range_command(chat, text)
                 elif text.startswith("/now") and chat == CHAT_ID:
                     tg("sendMessage", chat_id=chat, text="Fetching…")
-                    tg("sendMessage", chat_id=chat, text=f"Done: {run()} new notes.")
+                    tg("sendMessage", chat_id=chat, text=run())
         except Exception as e:
             print("poll error:", str(e).replace(TOKEN, "***"), flush=True)
             time.sleep(5)
