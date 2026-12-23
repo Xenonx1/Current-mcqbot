@@ -292,6 +292,116 @@ def answer(cb):
     tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
        reply_markup={"inline_keyboard": [[{"text": "Next question ▶", "callback_data": "next"}]]})
 
+GUJARAT_SCHEMES = ["Namo Lakshmi Yojana", "Namo Saraswati Vigyan Sadhana Yojana", "Vahli Dikri Yojana",
+    "Mukhyamantri Yuva Swavalamban Yojana", "Kunwarbai Nu Mameru Yojana", "Mukhyamantri Matrushakti Yojana",
+    "Ganga Swarupa Arthik Sahay Yojana", "Kisan Suryoday Yojana", "Manav Garima Yojana",
+    "Vanbandhu Kalyan Yojana", "Sujalam Sufalam Jal Abhiyan", "PMJAY-MA health scheme Gujarat"]
+INDIA_SCHEMES = ["PM-KISAN", "Ayushman Bharat PM-JAY", "PM Awas Yojana", "Jal Jeevan Mission",
+    "VB-G RAM G rural employment scheme", "PM Ujjwala Yojana", "PM Mudra Yojana", "PM Jan Dhan Yojana",
+    "PM Vishwakarma", "PM Surya Ghar Muft Bijli Yojana", "Poshan Abhiyaan", "Atal Pension Yojana"]
+SCHEMES = GUJARAT_SCHEMES + INDIA_SCHEMES
+memory_state = {}
+STYLE = ("Use very easy English. Plain text with emojis and short bullet points, **bold** key facts, "
+         "a blank line between entries. No tables, no intro. Never guess: write 'not confirmed' instead. ")
+
+def grounded(prompt):
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI_KEY},
+        json={"contents": [{"parts": [{"text": prompt}]}], "tools": [{"google_search": {}}]}, timeout=120)
+    r.raise_for_status()
+    parts = r.json()["candidates"][0]["content"]["parts"]
+    return "".join(p.get("text", "") for p in parts).strip()
+
+def send_long(chat, text, markup=None):
+    chunks, current = [], ""
+    for block in text.split("\n\n"):
+        if current and len(current) + len(block) > 3000:
+            chunks.append(current)
+            current = ""
+        current += block[:3000] + "\n\n"
+    chunks.append(current)
+    for i, chunk in enumerate(chunks):
+        extra = {"reply_markup": markup} if markup and i == len(chunks) - 1 else {}
+        tg("sendMessage", chat_id=chat, text=rich(chunk.strip()), parse_mode="HTML",
+           link_preview_options={"is_disabled": True}, **extra)
+        time.sleep(3)
+
+def dates(text, back, ahead):
+    parts = text.split()[1:]
+    if not parts:
+        return today() - timedelta(days=back), today() + timedelta(days=ahead)
+    start, end = sorted(datetime.strptime(p, "%d-%m-%Y").date() for p in parts[:2]) if len(parts) > 1 \
+        else [datetime.strptime(parts[0], "%d-%m-%Y").date()] * 2
+    if (end - start).days > 31:
+        raise ValueError("Choose 31 days or less.")
+    return start, end
+
+def days_command(chat, text):
+    start, end = dates(text, 0, 6)
+    tg("sendMessage", chat_id=chat, text="Finding important days…")
+    prompt = (STYLE + f"List important national, international and Gujarat days from {start:%d %B %Y} "
+              f"to {end:%d %B %Y} useful for GPSC. For each: date and name; first observed (year); "
+              "started or declared by whom; why; theme for that year.")
+    try:
+        answer_text = grounded(prompt)
+    except Exception as e:
+        print("search unavailable:", e, flush=True)
+        answer_text = "⚠️ Not checked by live search. Verify, especially themes.\n\n" + summarize_raw(prompt)
+    send_long(chat, answer_text)
+
+def appointments_command(chat, text):
+    start, end = dates(text, 30, 0)
+    tg("sendMessage", chat_id=chat, text="Finding appointments…")
+    prompt = (STYLE + f"List important appointments in India and Gujarat (and major world posts) from "
+              f"{start:%d %B %Y} to {end:%d %B %Y}. For each: person; post; which number holder "
+              "(for example 15th); successor to whom; term or time period; appointed by whom.")
+    try:
+        answer_text = grounded(prompt)
+    except Exception as e:
+        print("search unavailable:", e, flush=True)
+        query = f"(appointed+OR+takes+charge)+(India+OR+Gujarat)+after:{start}+before:{end + timedelta(days=1)}"
+        feed = get("https://news.google.com/rss/search?q=" + query + "&hl=en-IN&gl=IN&ceid=IN:en")
+        news = "\n".join(e.title for e in feedparser.parse(feed.content).entries[:40])
+        if not news:
+            return tg("sendMessage", chat_id=chat, text="No appointment news found for those dates.")
+        answer_text = ("⚠️ Made from headlines only, so details may be missing.\n\n" + summarize_raw(
+            prompt + " Use ONLY these headlines and skip anything not in them:\n" + news))
+    send_long(chat, answer_text)
+
+def scheme_index():
+    if DB:
+        row = db("INSERT INTO state VALUES ('scheme', 1) ON CONFLICT (name) "
+                 "DO UPDATE SET value = state.value + 1 RETURNING value")
+        return row[0] - 1
+    memory_state["scheme"] = memory_state.get("scheme", -1) + 1
+    return memory_state["scheme"]
+
+def scheme_command(chat, text):
+    wanted = text.partition(" ")[2].strip()
+    name = wanted or SCHEMES[scheme_index() % len(SCHEMES)]
+    tg("sendMessage", chat_id=chat, text=f"Preparing {name}…")
+    prompt = (STYLE + f"Explain the government scheme '{name}' for GPSC: government and department; "
+              "launch date; background and aim; eligibility; benefits; funding; how to apply; "
+              "latest changes; exam facts to remember.")
+    checked = True
+    try:
+        body = grounded(prompt)
+    except Exception as e:
+        print("search unavailable:", e, flush=True)
+        checked, body = False, summarize_raw(prompt)
+    warning = "" if checked else "⚠️ Not checked by live search. Confirm on the official site.\n\n"
+    link = "https://www.google.com/search?q=" + requests.utils.quote(name + " official site")
+    note = f"📌 <b>{html.escape(name)}</b>\n\n{html.escape(warning)}{rich(body[:2800])}"
+    save_note(link, note)
+    markup = {"inline_keyboard": [
+        [{"text": "📝 MCQ on this scheme", "callback_data": "q:" + key(link)}],
+        [{"text": "🔎 Check official site", "url": link},
+         {"text": "🔖 Save", "callback_data": "s:" + key(link)}]]}
+    send_long(chat, f"📌 **{name}**\n\n{warning}{body}", markup)
+
+COMMANDS = {"/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+
 def run():
     if not lock.acquire(blocking=False):
         return "A fetch is already running."
@@ -389,12 +499,21 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq - practice\n"
-                       "/range - notes by date\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat == CHAT_ID:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
                     tg("sendMessage", chat_id=chat, text="Retrying items without notes…")
                     tg("sendMessage", chat_id=chat, text=run())
+                elif chat == CHAT_ID and text.split(" ")[0].split("@")[0] in COMMANDS:
+                    try:
+                        COMMANDS[text.split(" ")[0].split("@")[0]](chat, text)
+                    except ValueError as e:
+                        tg("sendMessage", chat_id=chat,
+                           text=f"Use DD-MM-YYYY DD-MM-YYYY, up to 31 days. ({e})")
+                    except Exception as e:
+                        print("command failed:", str(e).replace(TOKEN, "***"), flush=True)
+                        tg("sendMessage", chat_id=chat, text="That failed. Try again in a minute.")
                 elif text.startswith("/now") and chat == CHAT_ID:
                     tg("sendMessage", chat_id=chat, text="Fetching…")
                     tg("sendMessage", chat_id=chat, text=run())
@@ -406,6 +525,7 @@ if __name__ == "__main__":
     if DB: db("CREATE TABLE IF NOT EXISTS seen (link TEXT PRIMARY KEY)")
     if DB: db("CREATE TABLE IF NOT EXISTS notes (link TEXT PRIMARY KEY, note TEXT, added TIMESTAMPTZ DEFAULT now())")
     if DB: db("CREATE TABLE IF NOT EXISTS saved (link TEXT PRIMARY KEY)")
+    if DB: db("CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, value INT)")
     server = HTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
