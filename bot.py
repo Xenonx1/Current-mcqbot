@@ -32,33 +32,49 @@ def get(url):
     r.raise_for_status()
     return r
 
-def pib():
-    for url in PIB_FEEDS:
-        for e in feedparser.parse(get(url).content).entries:
-            yield "India (PIB)", e.title, e.link
+texts = {}  # full article text supplied by a feed
+MIRRORS = ["https://benbenny141.github.io/pib-rss/feed.xml",
+           "https://gkgangavarapu.github.io/pibindia-rss/feed.xml"]
 
-def links(source, page, pattern):
-    soup = BeautifulSoup(get(page).text, "html.parser")
-    found = {}
-    for a in soup.find_all("a", href=True):
-        title = a.get_text(" ", strip=True)
-        if re.search(pattern, a["href"]) and len(title) > 25:
-            found[urljoin(page, a["href"])] = title
-    for link, title in list(found.items())[:15]:
-        yield source, title, link
+def pib():
+    for url in MIRRORS + PIB_FEEDS:  # unofficial mirrors first, official feed last
+        try:
+            entries = feedparser.parse(get(url).content).entries
+        except Exception as e:
+            print("PIB feed failed:", url, e, flush=True)
+            continue
+        if entries:
+            out = []
+            for e in entries:
+                if e.get("content"):
+                    texts[e.link] = BeautifulSoup(e.content[0].value, "html.parser").get_text(" ", strip=True)[:12000]
+                out.append(("India (PIB)", e.title, e.link))
+            return out
+    raise RuntimeError("every PIB feed was empty or failed")
+
+def headlines(label, query):
+    feed = get("https://news.google.com/rss/search?q=" + query + "+when:2d&hl=en-IN&gl=IN&ceid=IN:en")
+    return [(f"{label} (headline only)", e.title, e.link)
+            for e in feedparser.parse(feed.content).entries[:10]]
 
 def cmo():
-    return links("Gujarat (CMO)", "https://cmogujarat.gov.in/en/news", r"/latest-news/")
+    try:
+        soup = BeautifulSoup(get("https://cmogujarat.gov.in/en/news").text, "html.parser")
+        found = {urljoin("https://cmogujarat.gov.in", x["href"]): x.get_text(" ", strip=True)
+                 for x in soup.find_all("a", href=True)
+                 if "/latest-news/" in x["href"] and len(x.get_text(strip=True)) > 25}
+        if found:
+            return [("Gujarat (CMO)", t, l) for l, t in list(found.items())[:15]]
+    except Exception as e:
+        print("CMO site failed:", e, flush=True)
+    return headlines("Gujarat", "site:cmogujarat.gov.in")
 
 def mea():
-    items = list(links("World (MEA)", "https://www.mea.gov.in/press-releases", r"dtl/\d+"))
-    if not items:  # MEA list is often loaded by JavaScript: fall back to headlines
-        feed = get("https://news.google.com/rss/search?q=site:mea.gov.in+when:2d&hl=en-IN&gl=IN&ceid=IN:en")
-        items = [("World (MEA, headline only)", e.title, e.link)
-                 for e in feedparser.parse(feed.content).entries[:10]]
-    return items
+    return headlines("World (MEA)", "site:mea.gov.in")
 
 def article(link):
+    if link in texts:
+        return texts[link]
     soup = BeautifulSoup(get(link).text, "html.parser")
     box = soup.select_one("#PressReleaseStyle, .innner-page-main-about-us-content-right-part")
     nodes = [box] if box else soup.find_all("p")
