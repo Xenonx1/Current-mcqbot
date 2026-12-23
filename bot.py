@@ -2,6 +2,7 @@ import os, re, time, html, json, random, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urljoin
 from datetime import date, datetime, timedelta, timezone
+import hashlib, calendar
 import requests, feedparser, psycopg
 from bs4 import BeautifulSoup
 
@@ -18,11 +19,11 @@ lock, memory_seen = threading.Lock(), set()
 
 PROMPT = """You prepare GPSC/UPSC current affairs notes. Use only facts in the text.
 If it has no exam value (greetings, condolences, ceremonial or political remarks), reply exactly SKIP.
-Otherwise reply in plain text:
-Title line
-- Scheme/policy/event and ministry or department
-- Key dates, numbers, targets
-- Why it matters for the exam (GS paper)
+Write for a weak student: everyday words, short sentences, expand abbreviations.
+Otherwise return only JSON:
+{"title": "short headline", "ministry": "...", "summary": "3 short sentences in very easy English: what happened, who did it, why it matters; explain any hard term",
+ "points": ["3 to 5 short facts; wrap key names, numbers and dates in **double asterisks**"],
+ "why": "exam relevance in one line", "gs": "GS2", "tags": ["2 one-word topics"]}
 
 TEXT:
 """
@@ -46,16 +47,21 @@ def pib():
         if entries:
             out = []
             for e in entries:
+                when = e.get("published_parsed")
+                if when and time.time() - calendar.timegm(when) > 3 * 86400:
+                    continue
                 if e.get("content"):
                     texts[e.link] = BeautifulSoup(e.content[0].value, "html.parser").get_text(" ", strip=True)[:12000]
                 out.append(("India (PIB)", e.title, e.link))
-            return out
+            if out:
+                return out
     raise RuntimeError("every PIB feed was empty or failed")
 
 def headlines(label, query):
     feed = get("https://news.google.com/rss/search?q=" + query + "+when:2d&hl=en-IN&gl=IN&ceid=IN:en")
     return [(f"{label} (headline only)", e.title, e.link)
-            for e in feedparser.parse(feed.content).entries[:10]]
+            for e in feedparser.parse(feed.content).entries[:10]
+            if len(e.title.rsplit(" - ", 1)[0]) > 30]
 
 def cmo():
     try:
@@ -72,6 +78,17 @@ def cmo():
 def mea():
     return headlines("World (MEA)", "site:mea.gov.in")
 
+def full_article(link):
+    """Open the real page behind a Google News link; returns '' if that fails."""
+    try:
+        from googlenewsdecoder import gnewsdecoder
+        r = gnewsdecoder(link, interval=1)
+        real = r.get("decoded_url")
+        return article(real) if real else ""
+    except Exception as e:
+        print("could not open article:", e, flush=True)
+        return ""
+
 def article(link):
     if link in texts:
         return texts[link]
@@ -80,8 +97,54 @@ def article(link):
     nodes = [box] if box else soup.find_all("p")
     return " ".join(n.get_text(" ", strip=True) for n in nodes)[:12000]
 
+def rich(text):
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(str(text)))
+
 def summarize(text):
-    return summarize_raw(PROMPT + text)
+    raw = summarize_raw(PROMPT + text)
+    if raw.strip().upper().startswith("SKIP"):
+        return "SKIP"
+    d = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+    points = "\n\n".join("🔹 " + rich(p[:350]) for p in d["points"][:5])
+    tags = " ".join("#" + re.sub(r"\W", "", t) for t in [d.get("gs", "")] + d.get("tags", [])[:2] if t)
+    return (f"📌 <b>{html.escape(d['title'][:200])}</b>\n"
+            f"🏛 <i>{html.escape(d.get('ministry', '')[:150])}</i>\n\n"
+            f"🧠 <b>In simple words</b>\n{rich(d.get('summary', '')[:600])}\n\n<b>KEY FACTS</b>\n{points}\n\n"
+            f"🎯 <b>Exam angle:</b> {rich(d.get('why', '')[:300])}\n\n{tags}")
+
+def fmt(note):  # notes saved before this update are plain text
+    return note if note.startswith("📌") else html.escape(note[:3000])
+
+def key(link):
+    return hashlib.md5(link.encode()).hexdigest()[:16]
+
+def keyboard(link, saved_button=True):
+    row = [{"text": "📖 Source", "url": link}]
+    if saved_button:
+        row += [{"text": "📝 Quiz me", "callback_data": "q:" + key(link)},
+                {"text": "🔖 Save", "callback_data": "s:" + key(link)}]
+    return {"inline_keyboard": [row]}
+
+def find_note(k):
+    if DB:
+        return db("SELECT link, note FROM notes WHERE substr(md5(link),1,16)=%s", (k,))
+    return next(((l, n) for l, n in memory_notes.items() if key(l) == k), None)
+
+memory_saved = set()
+
+def show_saved(chat):
+    if DB:
+        with psycopg.connect(DB) as c:
+            rows = c.execute("SELECT n.link, n.note FROM saved s JOIN notes n USING (link) "
+                             "ORDER BY n.added DESC LIMIT 10").fetchall()
+    else:
+        rows = [(l, memory_notes[l]) for l in list(memory_saved)[-10:] if l in memory_notes]
+    if not rows:
+        return tg("sendMessage", chat_id=chat, text="Nothing saved yet.")
+    for link, note in rows:
+        tg("sendMessage", chat_id=chat, text=fmt(note), parse_mode="HTML",
+           reply_markup=keyboard(link))
+        time.sleep(3)
 
 def summarize_raw(prompt):
     r = requests.post(
@@ -127,8 +190,8 @@ def send_range(chat, start, end, skip=0):
     if not rows:
         return tg("sendMessage", chat_id=chat, text=f"No saved notes from {start} to {end}.")
     for link, note in rows[skip:skip + 10]:
-        tg("sendMessage", chat_id=chat, text=f"{note[:3500]}\n\n{link}",
-           link_preview_options={"is_disabled": True})
+        tg("sendMessage", chat_id=chat, text=fmt(note), parse_mode="HTML",
+           link_preview_options={"is_disabled": True}, reply_markup=keyboard(link))
         time.sleep(3)
     done = min(skip + 10, len(rows))
     extra = {}
@@ -167,8 +230,8 @@ def pick_note():
         asked.clear(); fresh = rows
     return random.choice(fresh)
 
-def ask(chat):
-    row = pick_note()
+def ask(chat, row=None):
+    row = row or pick_note()
     if not row:
         return tg("sendMessage", chat_id=chat, text="No notes yet. Send /now first.")
     link, note = row
@@ -188,9 +251,16 @@ def ask(chat):
     tg("sendMessage", chat_id=chat, text=body, reply_markup={"inline_keyboard": buttons})
 
 def answer(cb):
-    tg("answerCallbackQuery", callback_query_id=cb["id"])
     chat = str(cb["message"]["chat"]["id"])
-    if chat != CHAT_ID: return
+    row = find_note(cb["data"][2:]) if cb["data"][:2] in ("q:", "s:") else None
+    toast = ""
+    if chat == CHAT_ID and cb["data"].startswith("s:") and row:
+        if DB: db("INSERT INTO saved VALUES (%s) ON CONFLICT DO NOTHING", (row[0],))
+        else: memory_saved.add(row[0])
+        toast = "Saved ✅ See /saved"
+    tg("answerCallbackQuery", callback_query_id=cb["id"], text=toast)
+    if chat != CHAT_ID or cb["data"].startswith("s:"): return
+    if cb["data"].startswith("q:"): return ask(chat, row)
     if cb["data"] == "next": return ask(chat)
     if cb["data"].startswith("r:"):
         days = int(cb["data"][2:])
@@ -205,11 +275,11 @@ def answer(cb):
     else:
         right, options, why, link, note = quiz
         if int(choice) == right:
-            text = f"✅ Correct!\n{why}"
+            text = f"✅ <b>Correct!</b>\n{html.escape(why)}"
         else:
-            text = (f"❌ Wrong. Answer: {'ABCD'[right]}) {options[right]}\n{why}\n\n"
-                    f"📖 Revise:\n{note[:2500]}\n\n{link}")
-    tg("sendMessage", chat_id=chat, text=text,
+            text = (f"❌ <b>Wrong.</b> Answer: <b>{'ABCD'[right]}) {html.escape(options[right])}</b>\n"
+                    f"{html.escape(why)}\n\n📖 <b>Revise</b>\n{fmt(note)}\n\n{html.escape(link)}")
+    tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
        reply_markup={"inline_keyboard": [[{"text": "Next question ▶", "callback_data": "next"}]]})
 
 def run():
@@ -237,17 +307,32 @@ def run():
                     old += 1
                     continue
                 done += 1
-                text = title if "headline" in label else article(link)
+                if "headline" in label:
+                    text = full_article(link)
+                    if len(text) > 300:
+                        label = label.replace(" (headline only)", "")
+                    else:
+                        text = title + " " * 30
+                else:
+                    text = article(link)
                 if len(text) < 30:
                     empty += 1
                     continue
                 note = title if "headline" in label else summarize(text)
                 if note.upper() != "SKIP":
-                    msg = f"<b>{html.escape(label)}</b>\n{html.escape(note[:3500])}\n\n<a href=\"{html.escape(link)}\">Source</a>"
-                    tg("sendMessage", chat_id=CHAT_ID, text=msg, parse_mode="HTML",
-                       link_preview_options={"is_disabled": True})
+                    if "headline" in label:
+                        clean = re.sub(r"( - Ministry of External Affairs.*| - [^-]+)$", "", title)
+                        body = ("📰 <b>" + html.escape(clean) + "</b>\n\n"
+                                "<i>Full article couldn’t be opened. Tap Source to read it.</i>")
+                    else:
+                        body = note
+                        save_note(link, note)
+                    flag = "🇮🇳" if "India" in label else "🌍" if "World" in label else "🦁"
+                    tg("sendMessage", chat_id=CHAT_ID,
+                       text=f"{flag} <b>{html.escape(label.upper())}</b>\n━━━━━━━━━━━━\n{body}",
+                       parse_mode="HTML", link_preview_options={"is_disabled": True},
+                       reply_markup=keyboard(link, "headline" not in label))
                     sent += 1
-                    if "headline" not in label: save_note(link, note)
                 else:
                     skipped += 1
                 mark(link)
@@ -293,6 +378,11 @@ def commands():
                     ask(chat)
                 elif text.startswith("/range") and chat == CHAT_ID:
                     range_command(chat, text)
+                elif text.startswith("/saved") and chat == CHAT_ID:
+                    show_saved(chat)
+                elif text.startswith(("/help", "/start")):
+                    tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq - practice\n"
+                       "/range - notes by date\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/now") and chat == CHAT_ID:
                     tg("sendMessage", chat_id=chat, text="Fetching…")
                     tg("sendMessage", chat_id=chat, text=run())
@@ -303,6 +393,7 @@ def commands():
 if __name__ == "__main__":
     if DB: db("CREATE TABLE IF NOT EXISTS seen (link TEXT PRIMARY KEY)")
     if DB: db("CREATE TABLE IF NOT EXISTS notes (link TEXT PRIMARY KEY, note TEXT, added TIMESTAMPTZ DEFAULT now())")
+    if DB: db("CREATE TABLE IF NOT EXISTS saved (link TEXT PRIMARY KEY)")
     server = HTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()

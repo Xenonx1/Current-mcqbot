@@ -2,3 +2,5 @@ requests
 feedparser
 beautifulsoup4
 psycopg[binary]
+googlenewsdecoder
+selectolax<1.0
