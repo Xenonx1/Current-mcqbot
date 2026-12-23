@@ -304,14 +304,27 @@ memory_state = {}
 STYLE = ("Use very easy English. Plain text with emojis and short bullet points, **bold** key facts, "
          "a blank line between entries. No tables, no intro. Never guess: write 'not confirmed' instead. ")
 
-def grounded(prompt):
-    r = requests.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
-        headers={"x-goog-api-key": GEMINI_KEY},
-        json={"contents": [{"parts": [{"text": prompt}]}], "tools": [{"google_search": {}}]}, timeout=120)
-    r.raise_for_status()
-    parts = r.json()["candidates"][0]["content"]["parts"]
-    return "".join(p.get("text", "") for p in parts).strip()
+TAVILY_KEY = os.getenv("TAVILY_API_KEY")
+
+def grounded(prompt, queries):
+    """Search the web, then let Gemini write ONLY from what was found."""
+    if not TAVILY_KEY:
+        raise RuntimeError("TAVILY_API_KEY is not set")
+    pages = {}
+    for q in queries:
+        r = requests.post("https://api.tavily.com/search",
+            headers={"Authorization": f"Bearer {TAVILY_KEY}"},
+            json={"query": q, "max_results": 5, "include_raw_content": True}, timeout=60)
+        r.raise_for_status()
+        for x in r.json()["results"]:
+            pages[x["url"]] = (x.get("raw_content") or x.get("content") or "")[:6000]
+    if not pages:
+        raise RuntimeError("search returned nothing")
+    sources = "\n\n".join(f"SOURCE {u}\n{t}" for u, t in pages.items())
+    body = summarize_raw(prompt + "\nUse ONLY the sources below, not your memory. Prefer government (.gov.in) "
+                         "sources. If a detail is missing or sources disagree, say 'not confirmed'.\n\n" + sources)
+    links = sorted(pages, key=lambda u: ".gov.in" not in u)[:4]
+    return body + "\n\n🔗 Sources checked:\n" + "\n".join(links)
 
 def send_long(chat, text, markup=None):
     chunks, current = [], ""
@@ -344,7 +357,10 @@ def days_command(chat, text):
               f"to {end:%d %B %Y} useful for GPSC. For each: date and name; first observed (year); "
               "started or declared by whom; why; theme for that year.")
     try:
-        answer_text = grounded(prompt)
+        months = sorted({f"{start:%B %Y}", f"{end:%B %Y}"})
+        answer_text = grounded(prompt, [q for m in months for q in (
+            f"important days in {m} India international with theme",
+            f"{m} national and world days theme first observed", f"Gujarat special days {m}")])
     except Exception as e:
         print("search unavailable:", e, flush=True)
         answer_text = "⚠️ Not checked by live search. Verify, especially themes.\n\n" + summarize_raw(prompt)
@@ -357,7 +373,9 @@ def appointments_command(chat, text):
               f"{start:%d %B %Y} to {end:%d %B %Y}. For each: person; post; which number holder "
               "(for example 15th); successor to whom; term or time period; appointed by whom.")
     try:
-        answer_text = grounded(prompt)
+        period = f"{start:%d %B %Y} to {end:%d %B %Y}"
+        answer_text = grounded(prompt, [f"new appointments in India {period}",
+            f"Gujarat new appointment takes charge {period}", f"PIB appointment succeeds {end:%B %Y}"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
         query = f"(appointed+OR+takes+charge)+(India+OR+Gujarat)+after:{start}+before:{end + timedelta(days=1)}"
@@ -386,7 +404,8 @@ def scheme_command(chat, text):
               "latest changes; exam facts to remember.")
     checked = True
     try:
-        body = grounded(prompt)
+        body = grounded(prompt, [f"{name} official eligibility benefits how to apply",
+                                 f"{name} latest changes {today().year}"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
         checked, body = False, summarize_raw(prompt)
