@@ -19,6 +19,7 @@ lock, memory_seen = threading.Lock(), set()
 
 PROMPT = """You prepare GPSC/UPSC current affairs notes. Use only facts in the text.
 If it has no exam value (greetings, condolences, ceremonial or political remarks), reply exactly SKIP.
+Ignore website menus and links. If there is no actual news article in the text, reply SKIP.
 Write for a weak student: everyday words, short sentences, expand abbreviations.
 Otherwise return only JSON:
 {"title": "short headline", "ministry": "...", "summary": "3 short sentences in very easy English: what happened, who did it, why it matters; explain any hard term",
@@ -92,10 +93,19 @@ def full_article(link):
 def article(link):
     if link in texts:
         return texts[link]
-    soup = BeautifulSoup(get(link).text, "html.parser")
-    box = soup.select_one("#PressReleaseStyle, .innner-page-main-about-us-content-right-part")
-    nodes = [box] if box else soup.find_all("p")
-    return " ".join(n.get_text(" ", strip=True) for n in nodes)[:12000]
+    try:
+        soup = BeautifulSoup(get(link).text, "html.parser")
+        box = soup.select_one("#PressReleaseStyle, .innner-page-main-about-us-content-right-part")
+        nodes = [box] if box else soup.find_all("p")
+        text = " ".join(n.get_text(" ", strip=True) for n in nodes)
+        if len(text) > 300:
+            return text[:12000]
+    except Exception as e:
+        print("direct fetch failed:", link, e, flush=True)
+    # backup: a free reader service opens the page from its own servers
+    r = requests.get("https://r.jina.ai/" + link, timeout=60)
+    r.raise_for_status()
+    return r.text[:20000]
 
 def rich(text):
     return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(str(text)))
@@ -119,11 +129,11 @@ def key(link):
     return hashlib.md5(link.encode()).hexdigest()[:16]
 
 def keyboard(link, saved_button=True):
-    row = [{"text": "📖 Source", "url": link}]
+    rows = [[{"text": "📖 Read full article", "url": link}]]
     if saved_button:
-        row += [{"text": "📝 Quiz me", "callback_data": "q:" + key(link)},
-                {"text": "🔖 Save", "callback_data": "s:" + key(link)}]
-    return {"inline_keyboard": [row]}
+        rows.append([{"text": "📝 Quiz me", "callback_data": "q:" + key(link)},
+                {"text": "🔖 Save", "callback_data": "s:" + key(link)}])
+    return {"inline_keyboard": rows}
 
 def find_note(k):
     if DB:
@@ -307,31 +317,28 @@ def run():
                     old += 1
                     continue
                 done += 1
+                if re.search(r"photo gallery|pakshik|visit detail|edition", title, re.I):
+                    mark(link)
+                    continue
                 if "headline" in label:
                     text = full_article(link)
-                    if len(text) > 300:
-                        label = label.replace(" (headline only)", "")
-                    else:
-                        text = title + " " * 30
+                    label = label.replace(" (headline only)", "")
+                    if len(text) <= 300:
+                        empty += 1  # not marked, so it is retried next run
+                        continue
                 else:
                     text = article(link)
                 if len(text) < 30:
                     empty += 1
                     continue
-                note = title if "headline" in label else summarize(text)
+                note = summarize(text)
                 if note.upper() != "SKIP":
-                    if "headline" in label:
-                        clean = re.sub(r"( - Ministry of External Affairs.*| - [^-]+)$", "", title)
-                        body = ("📰 <b>" + html.escape(clean) + "</b>\n\n"
-                                "<i>Full article couldn’t be opened. Tap Source to read it.</i>")
-                    else:
-                        body = note
-                        save_note(link, note)
+                    save_note(link, note)
                     flag = "🇮🇳" if "India" in label else "🌍" if "World" in label else "🦁"
                     tg("sendMessage", chat_id=CHAT_ID,
-                       text=f"{flag} <b>{html.escape(label.upper())}</b>\n━━━━━━━━━━━━\n{body}",
+                       text=f"{flag} <b>{html.escape(label.upper())}</b>\n━━━━━━━━━━━━\n{note}",
                        parse_mode="HTML", link_preview_options={"is_disabled": True},
-                       reply_markup=keyboard(link, "headline" not in label))
+                       reply_markup=keyboard(link))
                     sent += 1
                 else:
                     skipped += 1
