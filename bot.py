@@ -35,8 +35,7 @@ def get(url):
     return r
 
 texts = {}  # full article text supplied by a feed
-MIRRORS = ["https://benbenny141.github.io/pib-rss/feed.xml",
-           "https://gkgangavarapu.github.io/pibindia-rss/feed.xml"]
+MIRRORS = ["https://gkgangavarapu.github.io/pibindia-rss/feed.xml"]
 
 def pib():
     for url in MIRRORS + PIB_FEEDS:  # unofficial mirrors first, official feed last
@@ -56,7 +55,8 @@ def pib():
                 out.append(("India (PIB)", e.title, e.link))
             if out:
                 return out
-    raise RuntimeError("every PIB feed was empty or failed")
+        print(f"PIB feed had nothing recent: {url} ({len(entries)} entries)", flush=True)
+    return headlines("India (PIB)", "site:pib.gov.in")
 
 def headlines(label, query):
     feed = get("https://news.google.com/rss/search?q=" + query + "+when:2d&hl=en-IN&gl=IN&ceid=IN:en")
@@ -390,6 +390,11 @@ def commands():
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq - practice\n"
                        "/range - notes by date\n/saved - bookmarks\n/id - chat ID")
+                elif text.startswith("/redo") and chat == CHAT_ID:
+                    if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
+                    else: memory_seen.intersection_update(memory_notes)
+                    tg("sendMessage", chat_id=chat, text="Retrying items without notes…")
+                    tg("sendMessage", chat_id=chat, text=run())
                 elif text.startswith("/now") and chat == CHAT_ID:
                     tg("sendMessage", chat_id=chat, text="Fetching…")
                     tg("sendMessage", chat_id=chat, text=run())
