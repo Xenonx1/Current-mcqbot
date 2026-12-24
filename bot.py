@@ -156,7 +156,46 @@ def show_saved(chat):
            reply_markup=keyboard(link))
         time.sleep(3)
 
+GROQ_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+LANGS = {"en": "very easy English", "gu": "simple Gujarati", "hi": "simple Hindi"}
+language = {"code": "en", "chosen": False}
+
+def lang_rule():
+    return (f"\n\nWrite all readable text in {LANGS[language['code']]}. Keep JSON keys, the tags and gs values, "
+            "and the word SKIP in English.")
+
+def groq(prompt):
+    r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {GROQ_KEY}"},
+        json={"model": GROQ_MODEL, "messages": [{"role": "user", "content": prompt}]}, timeout=90)
+    r.raise_for_status()
+    return r.json()["choices"][0]["message"]["content"].strip()
+
 def summarize_raw(prompt):
+    try:
+        return gemini(prompt + lang_rule())
+    except Exception as e:
+        if not GROQ_KEY:
+            raise
+        print("Gemini failed, using Groq:", e, flush=True)
+        return groq(prompt[:15000] + lang_rule())  # small free-plan token limit
+
+def set_language(chat, text):
+    code = text.partition(" ")[2].strip().lower()
+    if code not in LANGS:
+        buttons = [[{"text": t, "callback_data": "l:" + c}
+                    for t, c in (("English", "en"), ("ગુજરાતી", "gu"), ("हिन्दी", "hi"))]]
+        return tg("sendMessage", chat_id=chat, text="Choose a language:",
+                  reply_markup={"inline_keyboard": buttons})
+    language.update(code=code, chosen=True)
+    if DB:
+        db("INSERT INTO state VALUES ('lang', %s) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+           (list(LANGS).index(code),))
+    tg("sendMessage", chat_id=chat, text={"en": "Language: English", "gu": "ભાષા: ગુજરાતી",
+                                          "hi": "भाषा: हिन्दी"}[code])
+
+def gemini(prompt):
     r = requests.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
         headers={"x-goog-api-key": GEMINI_KEY},
@@ -270,6 +309,7 @@ def answer(cb):
         toast = "Saved ✅ See /saved"
     tg("answerCallbackQuery", callback_query_id=cb["id"], text=toast)
     if chat != CHAT_ID or cb["data"].startswith("s:"): return
+    if cb["data"].startswith("l:"): return set_language(chat, "/lang " + cb["data"][2:])
     if cb["data"].startswith("q:"): return ask(chat, row)
     if cb["data"] == "next": return ask(chat)
     if cb["data"].startswith("r:"):
@@ -323,6 +363,14 @@ def grounded(prompt, queries):
     sources = "\n\n".join(f"SOURCE {u}\n{t}" for u, t in pages.items())
     body = summarize_raw(prompt + "\nUse ONLY the sources below, not your memory. Prefer government (.gov.in) "
                          "sources. If a detail is missing or sources disagree, say 'not confirmed'.\n\n" + sources)
+    if GROQ_KEY:
+        try:
+            check = groq("Compare the ANSWER with the SOURCES. List at most 5 facts that are wrong or not "
+                         "supported, with the correction. If none, say no problems found in the excerpts.\n\n"
+                         f"ANSWER:\n{body[:5000]}\n\nSOURCES:\n{sources[:10000]}" + lang_rule())
+            body += "\n\n⚖️ Second AI check:\n\n" + check
+        except Exception as e:
+            print("second check failed:", e, flush=True)
     links = sorted(pages, key=lambda u: ".gov.in" not in u)[:4]
     return body + "\n\n🔗 Sources checked:\n" + "\n".join(links)
 
@@ -431,7 +479,7 @@ def day_command(chat, text):
     send_long(chat, grounded(prompt, [f"{name} {year} theme", f"{name} {year} theme PIB official",
                                       f"{name} history first observed"]))
 
-COMMANDS = {"/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+COMMANDS = {"/lang": set_language, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
 def pakshik(chat, doc):
     if doc.get("file_size", 0) > 20 * 1024 * 1024:
@@ -442,14 +490,14 @@ def pakshik(chat, doc):
     pdf.raise_for_status()
     prompt = ("This is an issue of Gujarat Pakshik magazine. Pick up to 15 items most useful for GPSC "
               "(schemes, policies, projects, awards, numbers, places, culture). Skip greetings and political "
-              "praise. Write in simple Gujarati. Use only facts printed in the PDF. Return only a JSON list: "
+              "praise. Use only facts printed in the PDF. Return only a JSON list: "
               '[{"title": "...", "page": 1, "points": ["3 to 5 facts"], "why": "exam relevance"}]')
     r = requests.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
         headers={"x-goog-api-key": GEMINI_KEY},
         json={"contents": [{"parts": [
             {"inline_data": {"mime_type": "application/pdf", "data": base64.b64encode(pdf.content).decode()}},
-            {"text": prompt}]}],
+            {"text": prompt + "\nWrite the text in " + LANGS[language['code'] if language['chosen'] else 'gu']}]}],
             "generationConfig": {"responseMimeType": "application/json"}}, timeout=300)
     r.raise_for_status()
     items = json.loads("".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"]))
@@ -569,7 +617,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq - practice\n"
-                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat == CHAT_ID:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
@@ -596,6 +644,9 @@ if __name__ == "__main__":
     if DB: db("CREATE TABLE IF NOT EXISTS notes (link TEXT PRIMARY KEY, note TEXT, added TIMESTAMPTZ DEFAULT now())")
     if DB: db("CREATE TABLE IF NOT EXISTS saved (link TEXT PRIMARY KEY)")
     if DB: db("CREATE TABLE IF NOT EXISTS state (name TEXT PRIMARY KEY, value INT)")
+    if DB:
+        row = db("SELECT value FROM state WHERE name='lang'")
+        if row: language.update(code=list(LANGS)[row[0]], chosen=True)
     server = HTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
