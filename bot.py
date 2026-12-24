@@ -375,8 +375,9 @@ def make_questions(chat, count, row=None):
         notes = "\n\n".join(f"NOTE {i}:\n{n[:2800]}" for i, (_, n) in enumerate(rows))
         avoid = "\n".join("- " + q[:150] for q, _a in (old + used)[-30:])
         raw = summarize_raw(
-            SCOPE + f"Write exactly {count + 2} different GPSC-style MCQs using only facts in these notes, "
-            "mixing statement-based and direct questions. Return only a JSON list: "
+            SCOPE + f"Write exactly {count + 2} different GPSC-style MCQs using only facts in these notes. "
+            f"Difficulty level {level['value']} of 5, {LEVELS[level['value']]}. "
+            "Return only a JSON list: "
             '[{"note": 0, "question": "...", "options": ["4 strings"], "answer": 0, '
             '"explanation": "1 or 2 short sentences, only about this question"}]'
             + (f"\n\nDo not repeat or reword these; test different facts:\n{avoid}" if avoid else "")
@@ -489,13 +490,19 @@ def quiz_tap(cb, chat):
     """Everyone answers once; the explanation is shown only on request, then deleted."""
     kind, qid, *rest = cb["data"].split(":")
     quiz = quizzes.get(qid)
-    def toast(text=""):
-        tg("answerCallbackQuery", callback_query_id=cb["id"], text=text)
+    def toast(text="", alert=False):
+        tg("answerCallbackQuery", callback_query_id=cb["id"], text=text[:200], show_alert=alert)
     if not quiz:
         return toast("This question has expired. Send /mcq.")
     right, options, why, link, note = quiz
     picks = votes.setdefault(qid, {})
     user = cb["from"]["id"]
+    def responses():
+        return "\n".join(f"{n[:15]}: {'ABCD'[c]} {'✅' if c == right else '❌'}" for n, c in picks.values())
+    if kind == "w":
+        if user not in picks:
+            return toast("Answer first to see what others chose.", True)
+        return toast(responses(), True)
     if kind == "v":
         if user not in picks:
             return toast("Answer first, then open the explanation.")
@@ -513,21 +520,45 @@ def quiz_tap(cb, chat):
         return toast(f"You already chose {'ABCD'[picks[user][1]]}.")
     choice = int(rest[0])
     picks[user] = (cb["from"].get("first_name", ""), choice)
-    toast("✅ Correct!" if choice == right else "❌ Wrong")
+    mine = "✅ Correct!" if choice == right else "❌ Wrong"
+    toast(f"{mine}\n\n{responses()}", True)
     question = cb["message"].get("text", "").split("\n\n👥")[0]
-    results = "\n".join(f"{n}: {'ABCD'[c]} {'✅' if c == right else '❌'}" for n, c in picks.values())
+    names = ", ".join(n for n, _ in picks.values())
     buttons = [[{"text": l, "callback_data": f"a:{qid}:{i}"} for i, l in enumerate("ABCD")],
-               [{"text": "💡 Explanation", "callback_data": f"v:{qid}"}],
+               [{"text": "💡 Explanation", "callback_data": f"v:{qid}"},
+                {"text": "👥 Responses", "callback_data": f"w:{qid}"}],
                [{"text": "Next question ▶", "callback_data": "next"},
                 {"text": "🧠 5 MCQs", "callback_data": "five"}]]
     tg("editMessageText", chat_id=chat, message_id=cb["message"]["message_id"],
-       text=f"{question}\n\n👥 Responses\n{results}"[:4096], reply_markup={"inline_keyboard": buttons})
+       text=f"{question}\n\n👥 Answered: {names}"[:4096], reply_markup={"inline_keyboard": buttons})
+
+LEVELS = {
+    1: "very easy: direct one-fact recall with clearly different options",
+    2: "easy: direct questions on important facts",
+    3: "medium: normal GPSC standard, mixing direct and two-statement questions",
+    4: "hard: statement-based and matching questions with close, confusing options",
+    5: "very hard: multi-statement, assertion-reason and matching questions that link several facts, "
+       "with very close options"}
+level = {"value": 3}
+
+def set_level(chat, text):
+    value = text.partition(" ")[2].strip()
+    if value not in ("1", "2", "3", "4", "5"):
+        buttons = [[{"text": str(n), "callback_data": f"d:{n}"} for n in LEVELS]]
+        return tg("sendMessage", chat_id=chat,
+                  text=f"Current level: {level['value']}. Choose difficulty (1 easiest, 5 hardest):",
+                  reply_markup={"inline_keyboard": buttons})
+    level["value"] = int(value)
+    if DB:
+        db("INSERT INTO state VALUES ('level', %s) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+           (level["value"],))
+    tg("sendMessage", chat_id=chat, text=f"Difficulty set to level {value}.")
 
 def answer(cb):
     chat = str(cb["message"]["chat"]["id"])
     row = find_note(cb["data"][2:]) if cb["data"][:2] in ("q:", "s:", "f:") else None
     toast = ""
-    if chat in CHATS and cb["data"].startswith(("a:", "v:")):
+    if chat in CHATS and cb["data"].startswith(("a:", "v:", "w:")):
         return quiz_tap(cb, chat)
     if chat in CHATS and cb["data"].startswith("s:") and row:
         if DB: db("INSERT INTO saved VALUES (%s) ON CONFLICT DO NOTHING", (row[0],))
@@ -535,6 +566,7 @@ def answer(cb):
         toast = "Saved ✅ See /saved"
     tg("answerCallbackQuery", callback_query_id=cb["id"], text=toast)
     if chat not in CHATS or cb["data"].startswith("s:"): return
+    if cb["data"].startswith("d:"): return set_level(chat, "/level " + cb["data"][2:])
     if cb["data"].startswith("l:"): return set_language(chat, "/lang " + cb["data"][2:])
     if cb["data"].startswith("q:"): return ask(chat, row)
     if cb["data"].startswith("f:"): return ask_five(chat, row)
@@ -827,7 +859,7 @@ def learn_command(chat, text):
          {"text": "🧠 5 MCQs", "callback_data": "f:" + key(link)}],
         [{"text": "🔖 Save", "callback_data": "s:" + key(link)}]]})
 
-COMMANDS = {"/learn": learn_command, "/lang": set_language, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+COMMANDS = {"/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
 PDF_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT",
     "properties": {"title": {"type": "STRING"}, "page": {"type": "INTEGER"},
@@ -1005,7 +1037,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
-                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-5\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat in CHATS:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
@@ -1035,6 +1067,8 @@ if __name__ == "__main__":
     if DB:
         row = db("SELECT value FROM state WHERE name='lang'")
         if row: language.update(code=list(LANGS)[row[0]], chosen=True)
+        row = db("SELECT value FROM state WHERE name='level'")
+        if row: level["value"] = row[0]
     server = HTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
