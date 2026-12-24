@@ -17,9 +17,13 @@ PIB_FEEDS = os.getenv("PIB_FEEDS", "https://pib.gov.in/RssMain.aspx?ModId=6&Lang
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/149 Safari/537.36"}
 lock, memory_seen = threading.Lock(), set()
 
+SCOPE = ("Study only government schemes of the Government of India (all-India) or of Gujarat. "
+         "Never include a scheme run by any other state or union territory. ")
+
 PROMPT = """You prepare GPSC/UPSC current affairs notes. Use only facts in the text.
 If it has no exam value (greetings, condolences, ceremonial or political remarks), reply exactly SKIP.
 Ignore website menus and links. If there is no actual news article in the text, reply SKIP.
+Schemes: only Government of India or Gujarat government schemes matter. If the news is about another state's scheme, reply SKIP.
 Write for a weak student: everyday words, short sentences, expand abbreviations.
 Otherwise return only JSON:
 {"title": "short headline", "ministry": "...", "summary": "3 short sentences in very easy English: what happened, who did it, why it matters; explain any hard term",
@@ -319,7 +323,7 @@ def ask(chat, row=None):
         return tg("sendMessage", chat_id=chat, text="No notes yet. Send /now first.")
     link, note = row
     raw = summarize_raw(
-        "Write one GPSC-style MCQ using only facts in these notes, in the same language as the notes. Return only JSON: "
+        SCOPE + "Write one GPSC-style MCQ using only facts in these notes, in the same language as the notes. Return only JSON: "
         '{"question": "...", "options": ["4 strings"], "answer": 0, "explanation": "..."} '
         "where answer is the index of the correct option and explanation is 1 or 2 short sentences only about this question.\n\nNOTES:\n" + note)
     q = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
@@ -346,7 +350,7 @@ def ask_five(chat, row=None):
     tg("sendMessage", chat_id=chat, text="🧠 Making 5 questions…")
     notes = "\n\n".join(f"NOTE {i}:\n{n[:2800]}" for i, (_, n) in enumerate(rows))
     raw = summarize_raw(
-        "Write exactly 5 GPSC-style MCQs using only facts in these notes, mixing statement-based and direct "
+        SCOPE + "Write exactly 5 GPSC-style MCQs using only facts in these notes, mixing statement-based and direct "
         "questions, in the same language as the notes. Return only a JSON list: "
         '[{"note": 0, "question": "...", "options": ["4 strings"], "answer": 0, '
         '"explanation": "1 or 2 short sentences, only about this question, why the answer is right"}]'
@@ -362,6 +366,49 @@ def ask_five(chat, row=None):
         tg("sendMessage", chat_id=chat, text=body, reply_markup={"inline_keyboard": [[
             {"text": l, "callback_data": f"a:{qid}:{i}"} for i, l in enumerate("ABCD")]]})
         time.sleep(3)
+
+def topic_row(chat, topic):
+    """Make a note on the asked topic, so the MCQ buttons work on it."""
+    words = set(re.findall(r"[^\s,.-]+", topic.lower()))
+    generic = {"scheme", "schemes", "yojana", "yojna", "yojnas", "yojanas", "government", "govt", "sarkari",
+               "gujarat", "gujrat", "india", "indian", "central", "of", "the", "ni", "યોજના", "ગુજરાત", "ભારત"}
+    if words <= generic:
+        if words & {"gujarat", "gujrat", "ગુજરાત"}:
+            pool = GUJARAT_SCHEMES
+        elif words & {"india", "indian", "central", "ભારત"}:
+            pool = INDIA_SCHEMES
+        else:
+            pool = SCHEMES
+        topic = random.choice(pool)
+    tg("sendMessage", chat_id=chat, text=f"📚 Preparing MCQ on {topic}…")
+    prompt = (STYLE + f"Give the exam facts on '{topic}'. If it is about another state's scheme, "
+              "reply only OUT OF SCOPE in English.")
+    try:
+        body = grounded(prompt, [f"{topic} official Gujarat India government"])
+    except Exception as e:
+        print("search unavailable:", e, flush=True)
+        body = summarize_raw(prompt)
+        tg("sendMessage", chat_id=chat, text="⚠️ Not checked by live search. Verify the answers.")
+    if body.strip().upper().startswith("OUT OF SCOPE"):
+        tg("sendMessage", chat_id=chat, text="Only Gujarat and Government of India schemes are covered.")
+        return None
+    link = "https://www.google.com/search?q=" + requests.utils.quote(topic)
+    note = f"📌 <b>{html.escape(topic)}</b>\n\n{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
+    save_note(link, note)
+    return link, note
+
+def quiz_command(chat, text):
+    command, _, topic = text.partition(" ")
+    make = ask_five if command.startswith("/quiz5") else ask
+    try:
+        if not topic.strip():
+            return make(chat)
+        row = topic_row(chat, topic.strip())
+        if row:
+            make(chat, row)
+    except Exception as e:
+        print("quiz failed:", str(e).replace(TOKEN, "***"), flush=True)
+        tg("sendMessage", chat_id=chat, text="Couldn't make the quiz. Try again later.")
 
 def answer(cb):
     chat = str(cb["message"]["chat"]["id"])
@@ -407,7 +454,7 @@ INDIA_SCHEMES = ["PM-KISAN", "Ayushman Bharat PM-JAY", "PM Awas Yojana", "Jal Je
     "PM Vishwakarma", "PM Surya Ghar Muft Bijli Yojana", "Poshan Abhiyaan", "Atal Pension Yojana"]
 SCHEMES = GUJARAT_SCHEMES + INDIA_SCHEMES
 memory_state = {}
-STYLE = ("You are a GPSC exam coach. Be DETAILED and complete: give every useful fact (full dates, years, places, "
+STYLE = (SCOPE + "You are a GPSC exam coach. Be DETAILED and complete: give every useful fact (full dates, years, places, "
          "people, amounts, limits, ministry or department, background, changes, related constitutional or legal "
          "points where relevant). Use easy words but never shorten by dropping facts. Start each entry with "
          "### emoji title, then sections with one fact per line, each line starting with a fitting emoji. "
@@ -583,6 +630,7 @@ def scheme_command(chat, text):
     prompt = (STYLE + f"Explain the government scheme '{name}' for GPSC: government and department; "
               "launch date; background and aim; eligibility; benefits; funding; how to apply; "
               "latest changes; exam facts to remember.")
+    prompt += " If this is another state's scheme, reply only OUT OF SCOPE in English."
     checked = True
     try:
         body = grounded(prompt, [f"{name} official eligibility benefits how to apply",
@@ -590,6 +638,8 @@ def scheme_command(chat, text):
     except Exception as e:
         print("search unavailable:", e, flush=True)
         checked, body = False, summarize_raw(prompt)
+    if body.strip().upper().startswith("OUT OF SCOPE"):
+        return tg("sendMessage", chat_id=chat, text="Only Gujarat and Government of India schemes are covered.")
     warning = "" if checked else "⚠️ Not checked by live search. Confirm on the official site.\n\n"
     link = "https://www.google.com/search?q=" + requests.utils.quote(name + " official site")
     note = f"📌 <b>{html.escape(name)}</b>\n\n{html.escape(warning)}{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
@@ -695,7 +745,7 @@ def pakshik(chat, doc):
     path = tg("getFile", file_id=doc["file_id"])["file_path"]
     pdf = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=120)
     pdf.raise_for_status()
-    prompt = ("This is an issue of Gujarat Pakshik magazine. Pick up to 15 items most useful for GPSC "
+    prompt = (SCOPE + "This is an issue of Gujarat Pakshik magazine. Pick up to 15 items most useful for GPSC "
               "(schemes, policies, projects, awards, numbers, places, culture). Skip greetings and political "
               "praise. Use only facts printed in the PDF. Return only a JSON list: "
               '[{"title": "...", "page": 1, "points": ["3 to 5 facts"], "why": "exam relevance"}]')
@@ -814,16 +864,14 @@ def commands():
                         tg("sendMessage", chat_id=chat, text="Couldn't process that PDF. Check the Render log.")
                 elif text.startswith("/id"):
                     tg("sendMessage", chat_id=chat, text=chat)
-                elif text.startswith("/quiz5") and chat == CHAT_ID:
-                    ask_five(chat)
-                elif text.startswith("/mcq") and chat == CHAT_ID:
-                    ask(chat)
+                elif text.startswith(("/quiz5", "/mcq")) and chat == CHAT_ID:
+                    quiz_command(chat, text)
                 elif text.startswith("/range") and chat == CHAT_ID:
                     range_command(chat, text)
                 elif text.startswith("/saved") and chat == CHAT_ID:
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
-                    tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq - practice\n/quiz5 - 5 MCQs\n/learn - teach a topic\n"
+                    tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
                        "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat == CHAT_ID:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
