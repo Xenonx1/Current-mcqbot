@@ -401,15 +401,32 @@ STYLE = ("You are a GPSC exam coach. Be DETAILED and complete: give every useful
          "`backticks`, key names in **bold**, the most asked fact in ++double plus++. Never nest marks. "
          "No tables, no JSON, no intro. Never guess: write 'not confirmed'. ")
 
+def groq_search(prompt):
+    last = None
+    for model in ("openai/gpt-oss-120b", "openai/gpt-oss-20b"):
+        r = requests.post("https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_KEY}"},
+            json={"model": model, "messages": [{"role": "user", "content": prompt}],
+                  "tools": [{"type": "browser_search"}], "tool_choice": "required"}, timeout=180)
+        if r.ok:
+            return r.json()["choices"][0]["message"]["content"].strip()
+        last = f"Groq {r.status_code}: {r.text[:200]}"
+        print(model, last, flush=True)
+    raise RuntimeError(last)
+
 def grounded(prompt, queries):
     try:
         return tavily_answer(prompt, queries)
     except Exception as e:
-        print("Tavily route failed:", e, flush=True)
+        why = f"Tavily: {str(e)[:200]}"
+        print(why, flush=True)
     if not GROQ_KEY:
-        raise RuntimeError("no live search worked (GROQ_API_KEY not set)")
-    body = groq(prompt + " Search the web first, prefer .gov.in pages, and end with the source links."
-                + lang_rule(""), "groq/compound")
+        raise RuntimeError(why + " | GROQ_API_KEY not set")
+    try:
+        body = groq_search(prompt + " Search the web first, prefer .gov.in pages, and list the source links."
+                           + lang_rule(""))
+    except Exception as e:
+        raise RuntimeError(f"{why} | {e}")
     return body + "\n\n🔎 Live search by Groq"
 
 def tavily_answer(prompt, queries):
@@ -541,8 +558,14 @@ def day_command(chat, text):
     prompt = (STYLE + f"Explain '{name}' for GPSC: date; theme for {year} with English meaning; first observed; "
               "started by whom; why that date. If sources give different themes, list each and say which "
               "official source, if any, supports it.")
-    send_long(chat, grounded(prompt, [f"{name} {year} theme", f"{name} {year} theme PIB official",
-                                      f"{name} history first observed"]))
+    try:
+        body = grounded(prompt, [f"{name} {year} theme", f"{name} {year} theme PIB official",
+                                 f"{name} history first observed"])
+    except Exception as e:
+        print("search unavailable:", e, flush=True)
+        body = (f"⚠️ Live search failed ({str(e)[:300]}). This is from AI memory, so verify it.\n\n"
+                + summarize_raw(prompt))
+    send_long(chat, body)
 
 COMMANDS = {"/lang": set_language, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
