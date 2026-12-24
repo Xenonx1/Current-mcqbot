@@ -209,7 +209,27 @@ def groq(prompt, model=None):
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"].strip()
 
+def wrong_script(text):
+    """True if the reply uses a script outside the chosen language."""
+    text = text.replace("\u0964", "").replace("\u0965", "")  # Indian full stops
+    bad = "\u0400-\u04ff\u0600-\u06ff\u0980-\u0a7f\u0b00-\u0dff\u0e00-\u0e7f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af"
+    if language["code"] != "hi":
+        bad += "\u0900-\u097f"
+    if language["code"] != "gu":
+        bad += "\u0a80-\u0aff"
+    return bool(re.search(f"[{bad}]", text))
+
 def summarize_raw(prompt):
+    for attempt in range(3):
+        out = summarize_once(prompt)
+        if not wrong_script(out):
+            return out
+        print(f"wrong language in reply, retrying ({attempt + 1})", flush=True)
+        prompt += (f"\n\nIMPORTANT: write only in {LANGS[language['code']]}. "
+                   "Never use Bengali or any other language or script, except English names.")
+    raise RuntimeError("AI kept replying in the wrong language")
+
+def summarize_once(prompt):
     try:
         return gemini(prompt + lang_rule(prompt))
     except Exception as e:
@@ -324,7 +344,7 @@ def ask(chat, row=None):
         return tg("sendMessage", chat_id=chat, text="No notes yet. Send /now first.")
     link, note = row
     raw = summarize_raw(
-        SCOPE + "Write one GPSC-style MCQ using only facts in these notes, in the same language as the notes. Return only JSON: "
+        SCOPE + "Write one GPSC-style MCQ using only facts in these notes. Return only JSON: "
         '{"question": "...", "options": ["4 strings"], "answer": 0, "explanation": "..."} '
         "where answer is the index of the correct option and explanation is 1 or 2 short sentences only about this question.\n\nNOTES:\n" + note)
     q = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
@@ -352,7 +372,7 @@ def ask_five(chat, row=None):
     notes = "\n\n".join(f"NOTE {i}:\n{n[:2800]}" for i, (_, n) in enumerate(rows))
     raw = summarize_raw(
         SCOPE + "Write exactly 5 GPSC-style MCQs using only facts in these notes, mixing statement-based and direct "
-        "questions, in the same language as the notes. Return only a JSON list: "
+        "questions. Return only a JSON list: "
         '[{"note": 0, "question": "...", "options": ["4 strings"], "answer": 0, '
         '"explanation": "1 or 2 short sentences, only about this question, why the answer is right"}]'
         "\n\n" + notes)
