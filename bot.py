@@ -185,10 +185,10 @@ def lang_rule(prompt):
         return rule + " Keep JSON keys, tags, gs values and the word SKIP in English."
     return rule + " Reply in plain text only, never JSON or code blocks."
 
-def groq(prompt):
+def groq(prompt, model=None):
     r = requests.post("https://api.groq.com/openai/v1/chat/completions",
         headers={"Authorization": f"Bearer {GROQ_KEY}"},
-        json={"model": GROQ_MODEL, "messages": [{"role": "user", "content": prompt}]}, timeout=90)
+        json={"model": model or GROQ_MODEL, "messages": [{"role": "user", "content": prompt}]}, timeout=90)
     r.raise_for_status()
     return r.json()["choices"][0]["message"]["content"].strip()
 
@@ -319,9 +319,39 @@ def ask(chat, row=None):
     buttons = [[{"text": l, "callback_data": f"a:{qid}:{i}"} for i, l in enumerate("ABCD")]]
     tg("sendMessage", chat_id=chat, text=body, reply_markup={"inline_keyboard": buttons})
 
+def ask_five(chat, row=None):
+    rows = [row] if row else []
+    while not row and len(rows) < 5:
+        r = pick_note()
+        if not r or r in rows:
+            break
+        rows.append(r)
+        asked.add(r[0])
+    if not rows:
+        return tg("sendMessage", chat_id=chat, text="No notes yet. Send /now or /scheme first.")
+    tg("sendMessage", chat_id=chat, text="🧠 Making 5 questions…")
+    notes = "\n\n".join(f"NOTE {i}:\n{n[:2800]}" for i, (_, n) in enumerate(rows))
+    raw = summarize_raw(
+        "Write exactly 5 GPSC-style MCQs using only facts in these notes, mixing statement-based and direct "
+        "questions, in the same language as the notes. Return only a JSON list: "
+        '[{"note": 0, "question": "...", "options": ["4 strings"], "answer": 0, '
+        '"explanation": "teach in 3 to 5 easy sentences why the answer is right and the others are wrong"}]'
+        "\n\n" + notes)
+    for n, q in enumerate(json.loads(raw[raw.find("["):raw.rfind("]") + 1])[:5], 1):
+        options = q["options"]
+        correct = options[int(q["answer"])]
+        random.shuffle(options)
+        link, note = rows[min(int(q.get("note", 0)), len(rows) - 1)]
+        qid = str(time.time_ns())
+        quizzes[qid] = (options.index(correct), options, q["explanation"], link, note)
+        body = f"Q{n}. {q['question']}\n\n" + "\n\n".join(f"{l}) {o}" for l, o in zip("ABCD", options))
+        tg("sendMessage", chat_id=chat, text=body, reply_markup={"inline_keyboard": [[
+            {"text": l, "callback_data": f"a:{qid}:{i}"} for i, l in enumerate("ABCD")]]})
+        time.sleep(3)
+
 def answer(cb):
     chat = str(cb["message"]["chat"]["id"])
-    row = find_note(cb["data"][2:]) if cb["data"][:2] in ("q:", "s:") else None
+    row = find_note(cb["data"][2:]) if cb["data"][:2] in ("q:", "s:", "f:") else None
     toast = ""
     if chat == CHAT_ID and cb["data"].startswith("s:") and row:
         if DB: db("INSERT INTO saved VALUES (%s) ON CONFLICT DO NOTHING", (row[0],))
@@ -331,6 +361,7 @@ def answer(cb):
     if chat != CHAT_ID or cb["data"].startswith("s:"): return
     if cb["data"].startswith("l:"): return set_language(chat, "/lang " + cb["data"][2:])
     if cb["data"].startswith("q:"): return ask(chat, row)
+    if cb["data"].startswith("f:") or cb["data"] == "five": return ask_five(chat, row)
     if cb["data"] == "next": return ask(chat)
     if cb["data"].startswith("r:"):
         days = int(cb["data"][2:])
@@ -350,7 +381,8 @@ def answer(cb):
             text = (f"❌ <b>Wrong.</b> Answer: <b>{'ABCD'[right]}) {html.escape(options[right])}</b>\n"
                     f"{html.escape(why)}\n\n📖 <b>Revise</b>\n{fmt(note)}\n\n{html.escape(link)}")
     tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
-       reply_markup={"inline_keyboard": [[{"text": "Next question ▶", "callback_data": "next"}]]})
+       reply_markup={"inline_keyboard": [[{"text": "Next question ▶", "callback_data": "next"}],
+                                         [{"text": "🧠 5 MCQs", "callback_data": "five"}]]})
 
 GUJARAT_SCHEMES = ["Namo Lakshmi Yojana", "Namo Saraswati Vigyan Sadhana Yojana", "Vahli Dikri Yojana",
     "Mukhyamantri Yuva Swavalamban Yojana", "Kunwarbai Nu Mameru Yojana", "Mukhyamantri Matrushakti Yojana",
@@ -361,14 +393,26 @@ INDIA_SCHEMES = ["PM-KISAN", "Ayushman Bharat PM-JAY", "PM Awas Yojana", "Jal Je
     "PM Vishwakarma", "PM Surya Ghar Muft Bijli Yojana", "Poshan Abhiyaan", "Atal Pension Yojana"]
 SCHEMES = GUJARAT_SCHEMES + INDIA_SCHEMES
 memory_state = {}
-STYLE = ("Use easy words. Start each entry with a heading line like ### 🗓 date: name. Then ONE detail per line, "
-         "each starting with a fitting emoji instead of a bullet: 📅 first observed or date, 👤 by whom, "
-         "🎯 aim, 🏷 theme, 🏛 post or department, 🔢 number, 🔁 successor to, ⏳ term, ✅ eligibility, "
-         "🎁 benefits, 💰 money, 📝 how to apply, ⭐ exam fact. Never join details with semicolons. "
-         "Put dates and numbers in `backticks`, key names in **bold**, the most asked fact in ++double plus++. "
-         "Never put one mark inside another. No tables, no JSON, no intro. Never guess: write 'not confirmed'. ")
+STYLE = ("You are a GPSC exam coach. Be DETAILED and complete: give every useful fact (full dates, years, places, "
+         "people, amounts, limits, ministry or department, background, changes, related constitutional or legal "
+         "points where relevant). Use easy words but never shorten by dropping facts. Start each entry with "
+         "### emoji title, then sections with one fact per line, each line starting with a fitting emoji. "
+         "Include only fields that apply; do not add empty or irrelevant fields. Put dates and numbers in "
+         "`backticks`, key names in **bold**, the most asked fact in ++double plus++. Never nest marks. "
+         "No tables, no JSON, no intro. Never guess: write 'not confirmed'. ")
 
 def grounded(prompt, queries):
+    try:
+        return tavily_answer(prompt, queries)
+    except Exception as e:
+        print("Tavily route failed:", e, flush=True)
+    if not GROQ_KEY:
+        raise RuntimeError("no live search worked (GROQ_API_KEY not set)")
+    body = groq(prompt + " Search the web first, prefer .gov.in pages, and end with the source links."
+                + lang_rule(""), "groq/compound")
+    return body + "\n\n🔎 Live search by Groq"
+
+def tavily_answer(prompt, queries):
     """Search the web, then let Gemini write ONLY from what was found."""
     if not TAVILY_KEY:
         raise RuntimeError("TAVILY_API_KEY is not set")
@@ -478,7 +522,8 @@ def scheme_command(chat, text):
     note = f"📌 <b>{html.escape(name)}</b>\n\n{html.escape(warning)}{rich(body[:2800].rsplit(chr(10), 1)[0])}"
     save_note(link, note)
     markup = {"inline_keyboard": [
-        [{"text": "📝 MCQ on this scheme", "callback_data": "q:" + key(link)}],
+        [{"text": "📝 MCQ on this scheme", "callback_data": "q:" + key(link)},
+         {"text": "🧠 5 MCQs", "callback_data": "f:" + key(link)}],
         [{"text": "🔎 Check official site", "url": link},
          {"text": "🔖 Save", "callback_data": "s:" + key(link)}]]}
     send_long(chat, f"📌 **{name}**\n\n{warning}{body}", markup)
@@ -626,6 +671,8 @@ def commands():
                         tg("sendMessage", chat_id=chat, text="Couldn't process that PDF. Check the Render log.")
                 elif text.startswith("/id"):
                     tg("sendMessage", chat_id=chat, text=chat)
+                elif text.startswith("/quiz5") and chat == CHAT_ID:
+                    ask_five(chat)
                 elif text.startswith("/mcq") and chat == CHAT_ID:
                     ask(chat)
                 elif text.startswith("/range") and chat == CHAT_ID:
@@ -633,7 +680,7 @@ def commands():
                 elif text.startswith("/saved") and chat == CHAT_ID:
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
-                    tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq - practice\n"
+                    tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq - practice\n/quiz5 - 5 MCQs\n"
                        "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat == CHAT_ID:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
