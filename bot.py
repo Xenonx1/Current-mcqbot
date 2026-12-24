@@ -409,7 +409,8 @@ def groq_search(prompt):
             json={"model": model, "messages": [{"role": "user", "content": prompt}],
                   "tools": [{"type": "browser_search"}], "tool_choice": "required"}, timeout=180)
         if r.ok:
-            return r.json()["choices"][0]["message"]["content"].strip()
+            text = r.json()["choices"][0]["message"]["content"]
+            return re.sub(r"[ \t]*【[^】\n]*†[^】\n]*】", "", text).strip()
         last = f"Groq {r.status_code}: {r.text[:200]}"
         print(model, last, flush=True)
     raise RuntimeError(last)
