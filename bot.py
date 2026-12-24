@@ -186,6 +186,7 @@ def show_saved(chat):
         time.sleep(3)
 
 GROQ_KEY = os.getenv("GROQ_API_KEY")
+TAVILY_KEY = os.getenv("TAVILY_API_KEY")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 LANGS = {"en": "very easy English", "gu": "simple Gujarati", "hi": "simple Hindi"}
 language = {"code": "en", "chosen": False}
@@ -645,6 +646,48 @@ def learn_command(chat, text):
 
 COMMANDS = {"/learn": learn_command, "/lang": set_language, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
+PDF_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT",
+    "properties": {"title": {"type": "STRING"}, "page": {"type": "INTEGER"},
+                   "points": {"type": "ARRAY", "items": {"type": "STRING"}}, "why": {"type": "STRING"}},
+    "required": ["title", "page", "points", "why"]}}
+
+def salvage(raw):
+    """Keep every complete item even if the JSON list is broken or cut off."""
+    items, pos, dec = [], 0, json.JSONDecoder()
+    while (pos := raw.find("{", pos)) != -1:
+        try:
+            obj, pos = dec.raw_decode(raw, pos)
+        except json.JSONDecodeError:
+            pos += 1
+            continue
+        if isinstance(obj, dict) and obj.get("title") and obj.get("points"):
+            items.append(obj)
+    return items
+
+def pdf_items(body):
+    best, last = [], "no reply"
+    for attempt in range(3):
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
+                              headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=300)
+            r.raise_for_status()
+            c = r.json()["candidates"][0]
+            raw = "".join(p.get("text", "") for p in c["content"]["parts"])
+            found = salvage(raw)
+            if len(found) > len(best):
+                best = found
+            json.loads(raw)
+            if found:
+                return found
+            last = "empty list"
+        except Exception as e:
+            last = str(e)[:300]
+        print(f"pdf attempt {attempt + 1} failed: {last}", flush=True)
+        time.sleep(20)
+    if best:
+        return best
+    raise RuntimeError(last)
+
 def pakshik(chat, doc):
     if doc.get("file_size", 0) > 20 * 1024 * 1024:
         return tg("sendMessage", chat_id=chat, text="PDF is over 20 MB. Compress or split it and send again.")
@@ -656,15 +699,12 @@ def pakshik(chat, doc):
               "(schemes, policies, projects, awards, numbers, places, culture). Skip greetings and political "
               "praise. Use only facts printed in the PDF. Return only a JSON list: "
               '[{"title": "...", "page": 1, "points": ["3 to 5 facts"], "why": "exam relevance"}]')
-    r = requests.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
-        headers={"x-goog-api-key": GEMINI_KEY},
-        json={"contents": [{"parts": [
-            {"inline_data": {"mime_type": "application/pdf", "data": base64.b64encode(pdf.content).decode()}},
-            {"text": prompt + "\nWrite the text in " + LANGS[language['code'] if language['chosen'] else 'gu']}]}],
-            "generationConfig": {"responseMimeType": "application/json"}}, timeout=300)
-    r.raise_for_status()
-    items = json.loads("".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"]))
+    body = {"contents": [{"parts": [
+                {"inline_data": {"mime_type": "application/pdf", "data": base64.b64encode(pdf.content).decode()}},
+                {"text": prompt + "\nWrite the text in " + LANGS[language['code'] if language['chosen'] else 'gu']}]}],
+            "generationConfig": {"responseMimeType": "application/json", "responseSchema": PDF_SCHEMA,
+                                 "maxOutputTokens": 32768}}
+    items = pdf_items(body)
     for i, d in enumerate(items[:15]):
         points = "\n\n".join("🔹 " + html.escape(str(p)[:350]) for p in d["points"][:5])
         note = (f"📌 <b>{html.escape(d['title'][:200])}</b>\n📖 ગુજરાત પાક્ષિક, PDF page {int(d.get('page', 0))}"
