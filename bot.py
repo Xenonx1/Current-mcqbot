@@ -1,3 +1,4 @@
+from collections import Counter
 import os, re, time, html, json, random, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urljoin
@@ -359,22 +360,74 @@ def is_repeat(question, correct, old):
     same = lambda a, b, limit: SequenceMatcher(None, a.lower(), b.lower()).ratio() > limit
     return any(same(question, q, 0.8) and same(correct, a, 0.7) for q, a in old)
 
-def statement_rule(total):
-    """The code, not the AI, picks which statements are true, so 'both' is not always right."""
-    names = ["only statement 1", "only statement 2", "both statements", "neither statement"]
-    wanted = ", ".join(f"question {i + 1}: {random.choice(names)}" for i in range(total))
-    return ("For any question with two factual statements: put each statement on its own new line, "
-            "ask which are correct, set \"statements\": true, and give exactly these options in this order: "
-            "only 1, only 2, both 1 and 2, neither 1 nor 2. If question number N is of this type, make its "
-            f"correct answer the one listed here ({wanted}). Make a statement false by changing one real "
-            "detail so that it looks believable, and give the true fact in the explanation. "
-            "Questions of other types have no new lines. ")
+AR_OPTIONS = ["Both A and R are true, and R explains A", "Both A and R are true, but R does not explain A",
+              "A is true, but R is false", "A is false, but R is true"]
+# pattern: (fixed options or None, how to write it)
+PATTERNS = {
+    "direct": (None, "one short question on a single fact (year, amount, age limit, department, beneficiary)"),
+    "statements": (["Only I", "Only II", "Both I and II", "Neither I nor II"],
+                   "two statements numbered I and II on separate lines, then ask which are correct"),
+    "how_many": (["Only one", "Only two", "All three", "None"],
+                 "three statements numbered 1 to 3 on separate lines, then ask how many are correct"),
+    "match": (None, "match the following: items P, Q, R, S on separate lines, then their partners 1 to 4 in mixed "
+                    "order on separate lines; each option is a code such as P-2, Q-4, R-1, S-3"),
+    "pairs": (["Only one", "Only two", "All three", "None"],
+              "three numbered pairs (scheme or feature - detail) on separate lines, then ask how many pairs are "
+              "correctly matched"),
+    "assertion": (AR_OPTIONS, "Assertion (A) and Reason (R) on separate lines, then ask for the correct choice"),
+    "not": (None, "ask which one of the four options is NOT correct or NOT part of the scheme"),
+    "scenario": (None, "describe a person in 1 or 2 lines, then ask which scheme or benefit applies to them"),
+    "order": (None, "four events or schemes numbered 1 to 4 on separate lines, to be put in order of year; only "
+                    "if the notes give all four years"),
+}
+# how often each pattern appears for each exam
+EXAMS = {
+    "gsssb": {"direct": 5, "match": 2, "not": 2, "scenario": 2, "statements": 1},
+    "gpsc": {"direct": 2, "statements": 3, "match": 2, "not": 2, "pairs": 1, "assertion": 1, "order": 1},
+    "upsc": {"how_many": 3, "statements": 2, "pairs": 2, "assertion": 2, "match": 1, "scenario": 1},
+}
+EXAMS["mixed"] = {p: sum(mix.get(p, 0) for mix in EXAMS.values()) for p in PATTERNS}
+exam, pattern_decks = {"value": "mixed"}, {}
+
+def next_pattern(chat):
+    """Deal patterns like cards, so the same type rarely comes twice in a row."""
+    deck = pattern_decks.setdefault((chat, exam["value"]), [])
+    if not deck:
+        deck.extend(p for p, n in EXAMS[exam["value"]].items() for _ in range(n))
+        random.shuffle(deck)
+    return deck.pop()
+
+def pattern_rules(patterns):
+    """The code, not the AI, picks each pattern and which choice is right for fixed-choice ones."""
+    lines = []
+    for i, name in enumerate(patterns, 1):
+        options, how = PATTERNS[name]
+        line = f'Question {i}: type "{name}": {how}.'
+        if options:
+            line += f" Use exactly these options in this order: {json.dumps(options)}. Correct option: " \
+                    f'"{random.choice(options)}".'
+        lines.append(line)
+    return ("\n".join(lines) + "\nMake a false statement by changing one real detail so it looks believable. "
+            "Wrong options must be close and believable. If the notes lack the facts for a type, write a "
+            '"direct" question instead. ')
+
+def set_exam(chat, text):
+    value = text.partition(" ")[2].strip().lower()
+    if value not in EXAMS:
+        return tg("sendMessage", chat_id=chat,
+                  text=f"Current style: {exam['value']}. Use /exam gpsc, /exam gsssb, /exam upsc or /exam mixed")
+    exam["value"] = value
+    if DB:
+        db("INSERT INTO state VALUES ('exam', %s) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+           (list(EXAMS).index(value),))
+    tg("sendMessage", chat_id=chat, text=f"Question style set to {value}.")
 
 def make_questions(chat, count, row=None):
-    """Return up to count new questions as (question, options, correct, why, link, note)."""
+    """Return up to count new questions as (question, options, correct, why, link, note).
+    row is one (link, note) pair, a list of them, or None for random saved notes."""
     old, found, used = list(recent_questions(chat)), [], []
     for _ in range(3):
-        rows = [row] if row else []
+        rows = row if isinstance(row, list) else [row] if row else []
         while not row and len(rows) < count:
             r = pick_note()
             if not r or r in rows:
@@ -385,18 +438,25 @@ def make_questions(chat, count, row=None):
             break
         notes = "\n\n".join(f"NOTE {i}:\n{n[:2800]}" for i, (_, n) in enumerate(rows))
         avoid = "\n".join("- " + q[:150] for q, _a in (old + used)[-30:])
+        patterns = [next_pattern(chat) for _ in range(count + 2)]
         raw = summarize_raw(
             SCOPE + f"Write exactly {count + 2} different GPSC-style MCQs using only facts in these notes. "
+            f"Spread the questions evenly across all the notes. "
             f"Difficulty level {level['value']} of 7, {LEVELS[level['value']]}. "
-            + statement_rule(count + 2) +
+            + pattern_rules(patterns) +
             "Return only a JSON list: "
-            '[{"note": 0, "question": "...", "options": ["4 strings"], "answer": 0, '
-            '"explanation": "1 or 2 short sentences, only about this question", "statements": false}]'
+            '[{"note": 0, "type": "direct", "question": "...", "options": ["4 strings"], "answer": 0, '
+            '"explanation": "short; for statements say which are false and give the true fact"}]'
             + (f"\n\nDo not repeat or reword these; test different facts:\n{avoid}" if avoid else "")
             + "\n\nNOTES:\n" + notes)
         for q in json.loads(raw[raw.find("["):raw.rfind("]") + 1]):
-            options = q["options"]
+            fixed = PATTERNS.get(q.get("type"), (None,))[0]
+            options = list(q["options"])
+            if len(options) != 4:
+                continue
             correct = options[int(q["answer"])]
+            if not fixed:
+                random.shuffle(options)
             if len(found) == count or is_repeat(q["question"], correct, old + used):
                 continue
             used.append((q["question"], correct))
@@ -408,8 +468,6 @@ def make_questions(chat, count, row=None):
 
 def send_questions(chat, questions, numbered):
     for n, (question, options, correct, why, link, note) in enumerate(questions, 1):
-        if not question.count("\n"):  # statement questions keep the usual choice order
-            random.shuffle(options)
         qid = str(time.time_ns())
         quizzes[qid] = (options.index(correct), options, why, link, note)
         head = f"Q{n}. " if numbered else ""
@@ -441,31 +499,171 @@ def next_quiz(chat, make):
         topic = topics.get(chat)
         if not topic:
             return make(chat)
-        row = topic_row(chat, topic)
-        if row:
-            make(chat, row)
+        rows = topic_rows(chat, topic, 3 if make is ask_five else 1)
+        if rows:
+            make(chat, rows)
     except Exception as e:
         print("quiz failed:", str(e).replace(TOKEN, "***"), flush=True)
         tg("sendMessage", chat_id=chat, text="Couldn't make the quiz. Try again later.")
 
-def topic_row(chat, topic):
-    """Make a note on the asked topic, so the MCQ buttons work on it."""
+SCHEME_WORDS = {"scheme", "schemes", "yojana", "yojna", "yojnas", "yojanas", "sarkari", "યોજના", "યોજનાઓ"}
+FILLER_WORDS = {"government", "govt", "gujarat", "gujrat", "india", "indian", "central", "of", "the", "ni", "na",
+                "ગુજરાત", "ભારત"}
+topic_lists, decks = {}, {}
+SCHEME_URL = "https://dbtgujarat.guj.nic.in/scheme/schemelist"
+scheme_db = []  # (name, department)
+DEPARTMENT_WORDS = {
+    "agriculture": "Agriculture", "farmer": "Agriculture", "farmers": "Agriculture", "kisan": "Agriculture",
+    "khedut": "Agriculture", "women": "Women", "mahila": "Women", "child": "Women", "tribal": "Tribal",
+    "adivasi": "Tribal", "education": "Education", "health": "Health", "labour": "Labour", "shramik": "Labour",
+    "sports": "Sports", "industry": "Industries", "forest": "Forest", "food": "Food", "social": "Social"}
+
+def parse_schemes(text):
+    """Read 'Department ...: N Scheme(s)' headings and the N names under each."""
+    heads = list(re.finditer(r"([^\n]*Department[^\n:]*?|[^\n]*Climate Change[^\n:]*?)\s*:?\s*(\d+)\s*Scheme\(s\)", text))
+    found = {}
+    for i, head in enumerate(heads):
+        dept = head.group(1).strip(" #*\t")
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        left = int(head.group(2))
+        for line in text[head.end():end].split("\n"):
+            name = re.sub(r"^[\s*•\-]*(\d+\s*[.)])?\s*", "", line)
+            name = re.sub(r"\(?\b[A-Z]{2,4}\s?-\s?\d+[A-Za-z0-9/]*\)?", "", name)  # budget codes
+            name = re.sub(r"\s+(State|CSS)\s*$", "", " ".join(name.split())).strip(" -*")
+            if left and len(name) > 5 and re.search("[A-Za-z]{3}", name):
+                left -= 1
+                found.setdefault(name, dept)
+    return list(found.items())
+
+def page_texts():
+    try:
+        yield BeautifulSoup(get(SCHEME_URL).text, "html.parser").get_text("\n", strip=True)
+    except Exception as e:
+        print("scheme page failed:", e, flush=True)
+    if TAVILY_KEY:  # second route if the site refuses the server
+        r = requests.post("https://api.tavily.com/extract", headers={"Authorization": f"Bearer {TAVILY_KEY}"},
+                          json={"urls": [SCHEME_URL], "extract_depth": "advanced"}, timeout=90)
+        r.raise_for_status()
+        yield "\n".join(x.get("raw_content") or "" for x in r.json()["results"])
+
+def refresh_schemes():
+    """Replace the saved list with what the official portal shows now. Returns how many were read."""
+    for text in page_texts():
+        rows = parse_schemes(text)
+        if len(rows) < 200:  # a broken page must not wipe a good list
+            print(f"scheme list too short ({len(rows)})", flush=True)
+            continue
+        scheme_db[:] = rows
+        if DB:
+            with psycopg.connect(DB) as c:
+                c.execute("DELETE FROM scheme_db")
+                c.cursor().executemany("INSERT INTO scheme_db (name, dept) VALUES (%s,%s)", rows)
+        return len(rows)
+    return 0
+
+def load_schemes():
+    """At start: use the saved list, and read the portal again if it is missing or over 7 days old."""
+    try:
+        old = True
+        if DB:
+            db("CREATE TABLE IF NOT EXISTS scheme_db (name TEXT PRIMARY KEY, dept TEXT, at TIMESTAMPTZ DEFAULT now())")
+            with psycopg.connect(DB) as c:
+                scheme_db[:] = c.execute("SELECT name, dept FROM scheme_db").fetchall()
+            old = db("SELECT coalesce(max(at) < now() - interval '7 days', true) FROM scheme_db")[0]
+        if old:
+            refresh_schemes()
+    except Exception as e:
+        print("scheme list not loaded:", e, flush=True)
+
+def schemes_command(chat, text):
+    if text.startswith("/refresh"):
+        tg("sendMessage", chat_id=chat, text="Reading the official scheme list…")
+        if not refresh_schemes():
+            return tg("sendMessage", chat_id=chat, text="Couldn't read the portal. Keeping the old list.")
+    if not scheme_db:
+        return tg("sendMessage", chat_id=chat, text="No portal list loaded yet. Send /refresh")
+    counts = Counter(dept for _, dept in scheme_db)
+    tg("sendMessage", chat_id=chat, text=f"{len(scheme_db)} schemes from the Gujarat DBT portal:\n\n"
+       + "\n".join(f"{d}: {n}" for d, n in counts.most_common()))
+
+def gujarat_pool():
+    return list(dict.fromkeys(GUJARAT_SCHEMES + [name for name, _ in scheme_db]))
+
+def shuffled(names):
+    """Deck order: well-known schemes (asked most) alternate with the rest of the database."""
+    top = [n for n in names if n in GUJARAT_SCHEMES or n in INDIA_SCHEMES]
+    rest = [n for n in names if n not in top]
+    random.shuffle(top)
+    random.shuffle(rest)
+    deck = []
+    while top or rest:
+        deck += [group.pop() for group in (top, rest) if group]
+    return deck[::-1]  # cards are taken from the end
+
+def topic_schemes(topic):
+    """Return (names, trusted). A broad topic gives many schemes; a specific one gives only itself."""
     words = set(re.findall(r"[^\s,.-]+", topic.lower()))
-    generic = {"scheme", "schemes", "yojana", "yojna", "yojnas", "yojanas", "government", "govt", "sarkari",
-               "gujarat", "gujrat", "india", "indian", "central", "of", "the", "ni", "યોજના", "ગુજરાત", "ભારત"}
-    if words <= generic:
+    if words <= SCHEME_WORDS | FILLER_WORDS:
         if words & {"gujarat", "gujrat", "ગુજરાત"}:
-            pool = GUJARAT_SCHEMES
-        elif words & {"india", "indian", "central", "ભારત"}:
-            pool = INDIA_SCHEMES
-        else:
-            pool = SCHEMES
-        topic = random.choice(pool)
+            return gujarat_pool(), True
+        if words & {"india", "indian", "central", "ભારત"}:
+            return INDIA_SCHEMES, True
+        return list(dict.fromkeys(gujarat_pool() + INDIA_SCHEMES)), True
+    if not words & SCHEME_WORDS:
+        return [topic], False
+    extra = words - SCHEME_WORDS - FILLER_WORDS
+    if words & {"gujarat", "gujrat", "ગુજરાત"} and len(extra) == 1:
+        key_word = DEPARTMENT_WORDS.get(next(iter(extra)))
+        names = [n for n, d in scheme_db if key_word and key_word in d]
+        if names:
+            return names, True
+    if topic.lower() not in topic_lists:
+        try:
+            raw = summarize_raw(
+                SCOPE + f"A student asked for MCQs on '{topic}'. If this is the name of one scheme, return a JSON "
+                "list with only that name. If it is a group of schemes (for example by sector or beneficiary), "
+                "return a JSON list of up to 12 real scheme names in that group. Return only the JSON list.")
+            names = json.loads(raw[raw.find("["):raw.rfind("]") + 1])
+            topic_lists[topic.lower()] = [str(n) for n in names][:12] or [topic]
+        except Exception as e:
+            print("could not list schemes:", str(e).replace(TOKEN, "***"), flush=True)
+            return [topic], False
+    return topic_lists[topic.lower()], False
+
+def topic_rows(chat, topic, want):
+    """Notes for the next question(s). Every scheme in a group gets a turn before any repeats."""
+    names, trusted = topic_schemes(topic)
+    deck = decks.setdefault((chat, topic.lower()), [])
+    rows, tried = [], set()
+    while len(rows) < min(want, len(names)) and len(tried) < len(names):
+        if not deck:
+            deck.extend(shuffled(names))
+        name = deck.pop()
+        if name in tried:
+            continue
+        tried.add(name)
+        row = scheme_note(chat, name, trusted)
+        if row:
+            rows.append(row)
+        elif len(tried) >= want + 2:  # do not search forever
+            break
+    if not rows:
+        tg("sendMessage", chat_id=chat, text="Only Gujarat and Government of India schemes are covered.")
+    return rows
+
+def scheme_note(chat, topic, trusted):
+    """Make (or reuse) a note on one topic, so the MCQ buttons work on it."""
     if topic.lower() in topic_cache:
         return topic_cache[topic.lower()]
+    link = "https://www.google.com/search?q=" + requests.utils.quote(topic)
+    saved = find_note(key(link))
+    if saved:
+        topic_cache[topic.lower()] = tuple(saved)
+        return topic_cache[topic.lower()]
     tg("sendMessage", chat_id=chat, text=f"📚 Preparing MCQ on {topic}…")
-    prompt = (STYLE + f"Give the exam facts on '{topic}'. If it is about another state's scheme, "
-              "reply only OUT OF SCOPE in English.")
+    prompt = STYLE + f"Give the exam facts on '{topic}'."
+    if not trusted:  # our own scheme lists need no scope check
+        prompt += " If it is about another state's scheme, reply only OUT OF SCOPE in English."
     try:
         body = grounded(prompt, [f"{topic} official Gujarat India government"])
     except Exception as e:
@@ -473,9 +671,7 @@ def topic_row(chat, topic):
         body = summarize_raw(prompt)
         tg("sendMessage", chat_id=chat, text="⚠️ Not checked by live search. Verify the answers.")
     if body.strip().upper().startswith("OUT OF SCOPE"):
-        tg("sendMessage", chat_id=chat, text="Only Gujarat and Government of India schemes are covered.")
         return None
-    link = "https://www.google.com/search?q=" + requests.utils.quote(topic)
     note = f"📌 <b>{html.escape(topic)}</b>\n\n{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
     save_note(link, note)
     topic_cache[topic.lower()] = link, note
@@ -631,7 +827,10 @@ def answer(cb):
 GUJARAT_SCHEMES = ["Namo Lakshmi Yojana", "Namo Saraswati Vigyan Sadhana Yojana", "Vahli Dikri Yojana",
     "Mukhyamantri Yuva Swavalamban Yojana", "Kunwarbai Nu Mameru Yojana", "Mukhyamantri Matrushakti Yojana",
     "Ganga Swarupa Arthik Sahay Yojana", "Kisan Suryoday Yojana", "Manav Garima Yojana",
-    "Vanbandhu Kalyan Yojana", "Sujalam Sufalam Jal Abhiyan", "PMJAY-MA health scheme Gujarat"]
+    "Vanbandhu Kalyan Yojana", "Sujalam Sufalam Jal Abhiyan", "PMJAY-MA health scheme Gujarat",
+    "Mukhyamantri Kanya Kelavani Nidhi", "Sat Phera Samuh Lagna Yojana", "Palak Mata Pita Yojana",
+    "Dudh Sanjivani Yojana", "Sagarkhedu Sarvangi Kalyan Yojana", "Shramik Annapurna Yojana Gujarat",
+    "Mukhyamantri Kisan Sahay Yojana", "Mukhyamantri Amrutam Yojana"]
 INDIA_SCHEMES = ["PM-KISAN", "Ayushman Bharat PM-JAY", "PM Awas Yojana", "Jal Jeevan Mission",
     "VB-G RAM G rural employment scheme", "PM Ujjwala Yojana", "PM Mudra Yojana", "PM Jan Dhan Yojana",
     "PM Vishwakarma", "PM Surya Ghar Muft Bijli Yojana", "Poshan Abhiyaan", "Atal Pension Yojana"]
@@ -877,7 +1076,7 @@ def learn_command(chat, text):
          {"text": "🧠 5 MCQs", "callback_data": "f:" + key(link)}],
         [{"text": "🔖 Save", "callback_data": "s:" + key(link)}]]})
 
-COMMANDS = {"/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+COMMANDS = {"/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
 PDF_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT",
     "properties": {"title": {"type": "STRING"}, "page": {"type": "INTEGER"},
@@ -1055,7 +1254,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
-                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat in CHATS:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
@@ -1087,6 +1286,9 @@ if __name__ == "__main__":
         if row: language.update(code=list(LANGS)[row[0]], chosen=True)
         row = db("SELECT value FROM state WHERE name='level'")
         if row: level["value"] = row[0]
+        row = db("SELECT value FROM state WHERE name='exam'")
+        if row: exam["value"] = list(EXAMS)[row[0]]
+    threading.Thread(target=load_schemes, daemon=True).start()
     server = HTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
