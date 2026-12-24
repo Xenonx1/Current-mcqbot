@@ -23,7 +23,7 @@ Ignore website menus and links. If there is no actual news article in the text, 
 Write for a weak student: everyday words, short sentences, expand abbreviations.
 Otherwise return only JSON:
 {"title": "short headline", "ministry": "...", "summary": "3 short sentences in very easy English: what happened, who did it, why it matters; explain any hard term",
- "points": ["3 to 5 short facts; wrap key names, numbers and dates in **double asterisks**"],
+ "points": ["3 to 5 short facts; key names in **bold**, numbers and dates in `backticks`, the most asked fact in ++double plus++; never nest marks"],
  "why": "exam relevance in one line", "gs": "GS2", "tags": ["2 one-word topics"]}
 
 TEXT:
@@ -79,12 +79,25 @@ def cmo():
 def mea():
     return headlines("World (MEA)", "site:mea.gov.in")
 
+real_urls = {}
+
+def send_image(chat, link):
+    try:
+        soup = BeautifulSoup(get(real_urls.get(link, link)).text, "html.parser")
+        tag = soup.find("meta", property="og:image")
+        url = urljoin(real_urls.get(link, link), tag["content"]) if tag and tag.get("content") else ""
+        if url and not re.search(r"logo|emblem|default|favicon", url, re.I):
+            tg("sendPhoto", chat_id=chat, photo=url)
+    except Exception as e:
+        print("no image:", link, str(e).replace(TOKEN, "***"), flush=True)
+
 def full_article(link):
     """Open the real page behind a Google News link; returns '' if that fails."""
     try:
         from googlenewsdecoder import gnewsdecoder
         r = gnewsdecoder(link, interval=1)
         real = r.get("decoded_url")
+        if real: real_urls[link] = real
         return article(real) if real else ""
     except Exception as e:
         print("could not open article:", e, flush=True)
@@ -108,7 +121,12 @@ def article(link):
     return r.text[:20000]
 
 def rich(text):
-    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(str(text)))
+    out = html.escape(str(text))
+    out = re.sub(r"\*\*\s*`([^`\n]+)`\s*\*\*", r"`\1`", out)  # mono cannot sit inside bold
+    out = re.sub(r"(?m)^#{1,4}\s*(.+)$", r"<b><u>\1</u></b>", out)
+    out = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", out)
+    out = re.sub(r"\+\+(.+?)\+\+", r"<u>\1</u>", out)
+    return re.sub(r"`([^`\n]+)`", r"<code>\1</code>", out)
 
 def summarize(text):
     raw = summarize_raw(PROMPT + text)
@@ -161,9 +179,11 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 LANGS = {"en": "very easy English", "gu": "simple Gujarati", "hi": "simple Hindi"}
 language = {"code": "en", "chosen": False}
 
-def lang_rule():
-    return (f"\n\nWrite all readable text in {LANGS[language['code']]}. Keep JSON keys, the tags and gs values, "
-            "and the word SKIP in English.")
+def lang_rule(prompt):
+    rule = f"\n\nWrite all readable text in {LANGS[language['code']]}."
+    if "JSON" in prompt:
+        return rule + " Keep JSON keys, tags, gs values and the word SKIP in English."
+    return rule + " Reply in plain text only, never JSON or code blocks."
 
 def groq(prompt):
     r = requests.post("https://api.groq.com/openai/v1/chat/completions",
@@ -174,12 +194,12 @@ def groq(prompt):
 
 def summarize_raw(prompt):
     try:
-        return gemini(prompt + lang_rule())
+        return gemini(prompt + lang_rule(prompt))
     except Exception as e:
         if not GROQ_KEY:
             raise
         print("Gemini failed, using Groq:", e, flush=True)
-        return groq(prompt[:15000] + lang_rule())  # small free-plan token limit
+        return groq(prompt[:15000] + lang_rule(prompt))  # small free-plan token limit
 
 def set_language(chat, text):
     code = text.partition(" ")[2].strip().lower()
@@ -341,8 +361,9 @@ INDIA_SCHEMES = ["PM-KISAN", "Ayushman Bharat PM-JAY", "PM Awas Yojana", "Jal Je
     "PM Vishwakarma", "PM Surya Ghar Muft Bijli Yojana", "Poshan Abhiyaan", "Atal Pension Yojana"]
 SCHEMES = GUJARAT_SCHEMES + INDIA_SCHEMES
 memory_state = {}
-STYLE = ("Use very easy English. Plain text with emojis and short bullet points, **bold** key facts, "
-         "a blank line between entries. No tables, no intro. Never guess: write 'not confirmed' instead. ")
+STYLE = ("Use easy words. Start each section with a line like ### 🎯 Heading, then short bullets starting with •. "
+         "Put dates, amounts and numbers in `backticks`, key names in **bold**, the most asked fact in ++double plus++. "
+         "Never put one mark inside another. A blank line between sections. No tables, no JSON, no intro. Never guess: write 'not confirmed' instead. ")
 
 TAVILY_KEY = os.getenv("TAVILY_API_KEY")
 
@@ -367,7 +388,7 @@ def grounded(prompt, queries):
         try:
             check = groq("Compare the ANSWER with the SOURCES. List at most 5 facts that are wrong or not "
                          "supported, with the correction. If none, say no problems found in the excerpts.\n\n"
-                         f"ANSWER:\n{body[:5000]}\n\nSOURCES:\n{sources[:10000]}" + lang_rule())
+                         f"ANSWER:\n{body[:5000]}\n\nSOURCES:\n{sources[:10000]}" + lang_rule(""))
             body += "\n\n⚖️ Second AI check:\n\n" + check
         except Exception as e:
             print("second check failed:", e, flush=True)
@@ -376,11 +397,11 @@ def grounded(prompt, queries):
 
 def send_long(chat, text, markup=None):
     chunks, current = [], ""
-    for block in text.split("\n\n"):
-        if current and len(current) + len(block) > 3000:
+    for line in text.split("\n"):
+        if current and len(current) + len(line) > 3000:
             chunks.append(current)
             current = ""
-        current += block[:3000] + "\n\n"
+        current += line[:3000] + "\n"
     chunks.append(current)
     for i, chunk in enumerate(chunks):
         extra = {"reply_markup": markup} if markup and i == len(chunks) - 1 else {}
@@ -459,7 +480,7 @@ def scheme_command(chat, text):
         checked, body = False, summarize_raw(prompt)
     warning = "" if checked else "⚠️ Not checked by live search. Confirm on the official site.\n\n"
     link = "https://www.google.com/search?q=" + requests.utils.quote(name + " official site")
-    note = f"📌 <b>{html.escape(name)}</b>\n\n{html.escape(warning)}{rich(body[:2800])}"
+    note = f"📌 <b>{html.escape(name)}</b>\n\n{html.escape(warning)}{rich(body[:2800].rsplit(chr(10), 1)[0])}"
     save_note(link, note)
     markup = {"inline_keyboard": [
         [{"text": "📝 MCQ on this scheme", "callback_data": "q:" + key(link)}],
@@ -556,6 +577,7 @@ def run():
                 if note.upper() != "SKIP":
                     save_note(link, note)
                     flag = "🇮🇳" if "India" in label else "🌍" if "World" in label else "🦁"
+                    send_image(CHAT_ID, link)
                     tg("sendMessage", chat_id=CHAT_ID,
                        text=f"{flag} <b>{html.escape(label.upper())}</b>\n━━━━━━━━━━━━\n{note}",
                        parse_mode="HTML", link_preview_options={"is_disabled": True},
