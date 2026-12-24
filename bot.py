@@ -359,6 +359,17 @@ def is_repeat(question, correct, old):
     same = lambda a, b, limit: SequenceMatcher(None, a.lower(), b.lower()).ratio() > limit
     return any(same(question, q, 0.8) and same(correct, a, 0.7) for q, a in old)
 
+def statement_rule(total):
+    """The code, not the AI, picks which statements are true, so 'both' is not always right."""
+    names = ["only statement 1", "only statement 2", "both statements", "neither statement"]
+    wanted = ", ".join(f"question {i + 1}: {random.choice(names)}" for i in range(total))
+    return ("For any question with two factual statements: put each statement on its own new line, "
+            "ask which are correct, set \"statements\": true, and give exactly these options in this order: "
+            "only 1, only 2, both 1 and 2, neither 1 nor 2. If question number N is of this type, make its "
+            f"correct answer the one listed here ({wanted}). Make a statement false by changing one real "
+            "detail so that it looks believable, and give the true fact in the explanation. "
+            "Questions of other types have no new lines. ")
+
 def make_questions(chat, count, row=None):
     """Return up to count new questions as (question, options, correct, why, link, note)."""
     old, found, used = list(recent_questions(chat)), [], []
@@ -376,10 +387,11 @@ def make_questions(chat, count, row=None):
         avoid = "\n".join("- " + q[:150] for q, _a in (old + used)[-30:])
         raw = summarize_raw(
             SCOPE + f"Write exactly {count + 2} different GPSC-style MCQs using only facts in these notes. "
-            f"Difficulty level {level['value']} of 5, {LEVELS[level['value']]}. "
+            f"Difficulty level {level['value']} of 7, {LEVELS[level['value']]}. "
+            + statement_rule(count + 2) +
             "Return only a JSON list: "
             '[{"note": 0, "question": "...", "options": ["4 strings"], "answer": 0, '
-            '"explanation": "1 or 2 short sentences, only about this question"}]'
+            '"explanation": "1 or 2 short sentences, only about this question", "statements": false}]'
             + (f"\n\nDo not repeat or reword these; test different facts:\n{avoid}" if avoid else "")
             + "\n\nNOTES:\n" + notes)
         for q in json.loads(raw[raw.find("["):raw.rfind("]") + 1]):
@@ -396,7 +408,8 @@ def make_questions(chat, count, row=None):
 
 def send_questions(chat, questions, numbered):
     for n, (question, options, correct, why, link, note) in enumerate(questions, 1):
-        random.shuffle(options)
+        if not question.count("\n"):  # statement questions keep the usual choice order
+            random.shuffle(options)
         qid = str(time.time_ns())
         quizzes[qid] = (options.index(correct), options, why, link, note)
         head = f"Q{n}. " if numbered else ""
@@ -538,15 +551,20 @@ LEVELS = {
     3: "medium: normal GPSC standard, mixing direct and two-statement questions",
     4: "hard: statement-based and matching questions with close, confusing options",
     5: "very hard: multi-statement, assertion-reason and matching questions that link several facts, "
-       "with very close options"}
+       "with very close options",
+    6: "expert: every question has tricky statements where one small detail (year, amount, age limit, "
+       "department) may be subtly changed",
+    7: "toughest: multi-statement questions combining several facts, with very subtle traps and "
+       "near-identical choices"}
 level = {"value": 3}
 
 def set_level(chat, text):
     value = text.partition(" ")[2].strip()
-    if value not in ("1", "2", "3", "4", "5"):
-        buttons = [[{"text": str(n), "callback_data": f"d:{n}"} for n in LEVELS]]
+    if value not in ("1", "2", "3", "4", "5", "6", "7"):
+        buttons = [[{"text": str(n), "callback_data": f"d:{n}"} for n in row]
+                   for row in ((1, 2, 3, 4), (5, 6, 7))]
         return tg("sendMessage", chat_id=chat,
-                  text=f"Current level: {level['value']}. Choose difficulty (1 easiest, 5 hardest):",
+                  text=f"Current level: {level['value']}. Choose difficulty (1 easiest, 7 hardest):",
                   reply_markup={"inline_keyboard": buttons})
     level["value"] = int(value)
     if DB:
@@ -1037,7 +1055,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
-                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-5\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat in CHATS:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
