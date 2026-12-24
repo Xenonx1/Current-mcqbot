@@ -1,7 +1,7 @@
 from collections import Counter
 import os, re, time, html, json, random, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from datetime import date, datetime, timedelta, timezone
 import hashlib, calendar, base64
 from difflib import SequenceMatcher
@@ -422,6 +422,19 @@ def set_exam(chat, text):
            (list(EXAMS).index(value),))
     tg("sendMessage", chat_id=chat, text=f"Question style set to {value}.")
 
+def checked(questions, notes):
+    """A second AI pass keeps only questions whose marked answer the notes really support."""
+    items = [{"id": i, "question": q["question"], "options": q["options"],
+              "marked_answer": q["options"][int(q["answer"])], "explanation": q["explanation"]}
+             for i, q in enumerate(questions)]
+    raw = summarize_raw(
+        "Check these MCQs strictly against the NOTES. Pass a question only if the notes prove the marked answer "
+        "is correct, exactly one option is correct, and the explanation has no fact missing from the notes. "
+        "Return only a JSON list of the ids that pass.\n\nMCQS:\n" + json.dumps(items, ensure_ascii=False)
+        + "\n\nNOTES:\n" + notes)
+    passed = {int(i) for i in json.loads(raw[raw.find("["):raw.rfind("]") + 1])}
+    return [q for i, q in enumerate(questions) if i in passed]
+
 def make_questions(chat, count, row=None):
     """Return up to count new questions as (question, options, correct, why, link, note).
     row is one (link, note) pair, a list of them, or None for random saved notes."""
@@ -449,7 +462,9 @@ def make_questions(chat, count, row=None):
             '"explanation": "short; for statements say which are false and give the true fact"}]'
             + (f"\n\nDo not repeat or reword these; test different facts:\n{avoid}" if avoid else "")
             + "\n\nNOTES:\n" + notes)
-        for q in json.loads(raw[raw.find("["):raw.rfind("]") + 1]):
+        drafts = [q for q in json.loads(raw[raw.find("["):raw.rfind("]") + 1])
+                  if len(q["options"]) == 4 and 0 <= int(q["answer"]) < 4]
+        for q in checked(drafts, notes):
             fixed = PATTERNS.get(q.get("type"), (None,))[0]
             options = list(q["options"])
             if len(options) != 4:
@@ -648,14 +663,15 @@ def topic_rows(chat, topic, want):
         elif len(tried) >= want + 2:  # do not search forever
             break
     if not rows:
-        tg("sendMessage", chat_id=chat, text="Only Gujarat and Government of India schemes are covered.")
+        tg("sendMessage", chat_id=chat, text="No question this time. Only Gujarat and India schemes with a "
+                                             "trusted source are covered.")
     return rows
 
 def scheme_note(chat, topic, trusted):
     """Make (or reuse) a note on one topic, so the MCQ buttons work on it."""
     if topic.lower() in topic_cache:
         return topic_cache[topic.lower()]
-    link = "https://www.google.com/search?q=" + requests.utils.quote(topic)
+    link = "https://www.google.com/search?hl=en&q=" + requests.utils.quote(topic)
     saved = find_note(key(link))
     if saved:
         topic_cache[topic.lower()] = tuple(saved)
@@ -668,8 +684,8 @@ def scheme_note(chat, topic, trusted):
         body = grounded(prompt, [f"{topic} official Gujarat India government"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        body = summarize_raw(prompt)
-        tg("sendMessage", chat_id=chat, text="⚠️ Not checked by live search. Verify the answers.")
+        tg("sendMessage", chat_id=chat, text=f"Skipped {topic}: no trusted source found.")
+        return None
     if body.strip().upper().startswith("OUT OF SCOPE"):
         return None
     note = f"📌 <b>{html.escape(topic)}</b>\n\n{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
@@ -858,7 +874,23 @@ def groq_search(prompt):
         print(model, last, flush=True)
     raise RuntimeError(last)
 
+# government sites first; these others are used when official pages are missing or unreachable
+TRUSTED = ["gov.in", "nic.in", "vikaspedia.in", "newsonair.gov.in", "thehindu.com", "indianexpress.com",
+           "pib.gov.in", "business-standard.com", "livemint.com", "downtoearth.org.in", "deshgujarat.com",
+           "drishtiias.com", "prsindia.org"]
+UNVERIFIED = "Couldn't confirm this from a trusted source right now, so I won't guess. Try again later."
+
+def host_of(url):
+    return (urlparse(url).hostname or "").lower()
+
+def official(url):
+    return host_of(url).endswith((".gov.in", ".nic.in"))
+
+def trusted(url):
+    return any(host_of(url) == d or host_of(url).endswith("." + d) for d in TRUSTED)
+
 def grounded(prompt, queries):
+    """Facts from trusted sites only. Raises if none can be found; never answers from AI memory."""
     try:
         return tavily_answer(prompt, queries)
     except Exception as e:
@@ -867,32 +899,39 @@ def grounded(prompt, queries):
     if not GROQ_KEY:
         raise RuntimeError(why + " | GROQ_API_KEY not set")
     try:
-        body = groq_search(prompt + " Search the web first, prefer .gov.in pages, and list the source links."
-                           + lang_rule(""))
+        body = groq_search(prompt + " Search the web first. Use official .gov.in pages, or if they are not "
+                           "reachable only these sites: " + ", ".join(TRUSTED) + ". List the source links. "
+                           "Leave out any fact you cannot find there." + lang_rule(""))
     except Exception as e:
         raise RuntimeError(f"{why} | {e}")
+    if not any(trusted(u) for u in re.findall(r"https?://[^\s)\]>]+", body)):
+        raise RuntimeError(why + " | Groq gave no trusted source")
     return body + "\n\n🔎 Live search by Groq"
 
 def tavily_answer(prompt, queries):
-    """Search the web, then let Gemini write ONLY from what was found."""
+    """Search trusted sites, then let Gemini write ONLY from what was found."""
     if not TAVILY_KEY:
         raise RuntimeError("TAVILY_API_KEY is not set")
     pages, titles = {}, {}
     for q in queries:
-        r = requests.post("https://api.tavily.com/search",
-            headers={"Authorization": f"Bearer {TAVILY_KEY}"},
-            json={"query": q, "max_results": 5, "include_raw_content": True}, timeout=60)
-        r.raise_for_status()
-        for x in r.json()["results"]:
-            titles[x["url"]] = re.sub(r"[\[\]\n]", " ", x.get("title") or "Source")[:90]
-            pages[x["url"]] = (x.get("raw_content") or x.get("content") or "")[:6000]
+        for limit in ({"include_domains": TRUSTED}, {}):  # second try if the site filter finds nothing
+            r = requests.post("https://api.tavily.com/search",
+                headers={"Authorization": f"Bearer {TAVILY_KEY}"},
+                json={"query": q, "max_results": 8, "include_raw_content": True, **limit}, timeout=60)
+            r.raise_for_status()
+            good = [x for x in r.json()["results"] if trusted(x["url"])]
+            for x in sorted(good, key=lambda x: not official(x["url"]))[:5]:
+                titles[x["url"]] = re.sub(r"[\[\]\n]", " ", x.get("title") or "Source")[:90]
+                pages[x["url"]] = (x.get("raw_content") or x.get("content") or "")[:6000]
+            if good:
+                break
     if not pages:
-        raise RuntimeError("search returned nothing")
-    sources = "\n\n".join(f"SOURCE {u}\n{t}" for u, t in pages.items())
-    body = summarize_raw(prompt + "\nUse ONLY the sources below, not your memory. Prefer government (.gov.in) "
-                         "sources. If a detail is missing or sources disagree, say 'not confirmed'.\n\n" + sources)
-    links = sorted(pages, key=lambda u: ".gov.in" not in u)[:4]
-    return body + "\n\n🔗 Sources checked:\n" + "\n".join(f"📄 [{titles[u]}]({u})" for u in links)
+        raise RuntimeError("no trusted source found")
+    ordered = sorted(pages, key=lambda u: not official(u))
+    sources = "\n\n".join(f"SOURCE {u}\n{pages[u]}" for u in ordered)
+    body = summarize_raw(prompt + "\nUse ONLY the sources below, not your memory. When they disagree, official "
+                         "(.gov.in) sources win; if there is no official one, leave that detail out.\n\n" + sources)
+    return body + "\n\n🔗 Sources checked:\n" + "\n".join(f"📄 [{titles[u]}]({u})" for u in ordered[:4])
 
 TABLE = re.compile(r"(?:^[ \t]*\|.*\|[ \t]*(?:\n|$)){2,}", re.M)
 
@@ -973,7 +1012,7 @@ def days_command(chat, text):
             f"{m} national and world days theme first observed", f"Gujarat special days {m}")])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        answer_text = "⚠️ Not checked by live search. Verify, especially themes.\n\n" + summarize_raw(prompt)
+        return tg("sendMessage", chat_id=chat, text=UNVERIFIED)
     send_long(chat, answer_text)
 
 def appointments_command(chat, text):
@@ -988,13 +1027,7 @@ def appointments_command(chat, text):
             f"Gujarat new appointment takes charge {period}", f"PIB appointment succeeds {end:%B %Y}"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        query = f"(appointed+OR+takes+charge)+(India+OR+Gujarat)+after:{start}+before:{end + timedelta(days=1)}"
-        feed = get("https://news.google.com/rss/search?q=" + query + "&hl=en-IN&gl=IN&ceid=IN:en")
-        news = "\n".join(e.title for e in feedparser.parse(feed.content).entries[:40])
-        if not news:
-            return tg("sendMessage", chat_id=chat, text="No appointment news found for those dates.")
-        answer_text = ("⚠️ Made from headlines only, so details may be missing.\n\n" + summarize_raw(
-            prompt + " Use ONLY these headlines and skip anything not in them:\n" + news))
+        return tg("sendMessage", chat_id=chat, text=UNVERIFIED)
     send_long(chat, answer_text)
 
 def scheme_index():
@@ -1013,16 +1046,15 @@ def scheme_command(chat, text):
               "launch date; background and aim; eligibility; benefits; funding; how to apply; "
               "latest changes; exam facts to remember.")
     prompt += " If this is another state's scheme, reply only OUT OF SCOPE in English."
-    checked = True
     try:
         body = grounded(prompt, [f"{name} official eligibility benefits how to apply",
                                  f"{name} latest changes {today().year}"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        checked, body = False, summarize_raw(prompt)
+        return tg("sendMessage", chat_id=chat, text=UNVERIFIED)
     if body.strip().upper().startswith("OUT OF SCOPE"):
         return tg("sendMessage", chat_id=chat, text="Only Gujarat and Government of India schemes are covered.")
-    warning = "" if checked else "⚠️ Not checked by live search. Confirm on the official site.\n\n"
+    warning = ""
     link = "https://www.google.com/search?q=" + requests.utils.quote(name + " official site")
     note = f"📌 <b>{html.escape(name)}</b>\n\n{html.escape(warning)}{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
     save_note(link, note)
@@ -1047,8 +1079,7 @@ def day_command(chat, text):
                                  f"{name} history first observed"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        body = (f"⚠️ Live search failed ({str(e)[:300]}). This is from AI memory, so verify it.\n\n"
-                + summarize_raw(prompt))
+        return tg("sendMessage", chat_id=chat, text=UNVERIFIED)
     send_long(chat, body)
 
 def learn_command(chat, text):
@@ -1066,8 +1097,7 @@ def learn_command(chat, text):
                                  f"{topic} latest {today().year}", f"{topic} Gujarat"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        warning = "⚠️ Not checked by live search. Verify before memorising.\n\n"
-        body = summarize_raw(prompt.replace("Write references as [page title](url).", ""))
+        return tg("sendMessage", chat_id=chat, text=UNVERIFIED)
     link = "https://www.google.com/search?q=" + requests.utils.quote(topic)
     save_note(link, f"📌 <b>{html.escape(topic)}</b>\n\n{html.escape(warning)}"
                     f"{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}")
