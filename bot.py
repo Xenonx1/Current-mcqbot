@@ -7,7 +7,8 @@ import requests, feedparser, psycopg
 from bs4 import BeautifulSoup
 
 TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = os.environ["CHAT_ID"]
+CHATS = [c.strip() for c in os.environ["CHAT_ID"].split(",") if c.strip()]
+CHAT_ID = CHATS[0]  # news updates go only to the first chat
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 DB = os.getenv("DATABASE_URL")
@@ -414,12 +415,12 @@ def answer(cb):
     chat = str(cb["message"]["chat"]["id"])
     row = find_note(cb["data"][2:]) if cb["data"][:2] in ("q:", "s:", "f:") else None
     toast = ""
-    if chat == CHAT_ID and cb["data"].startswith("s:") and row:
+    if chat in CHATS and cb["data"].startswith("s:") and row:
         if DB: db("INSERT INTO saved VALUES (%s) ON CONFLICT DO NOTHING", (row[0],))
         else: memory_saved.add(row[0])
         toast = "Saved ✅ See /saved"
     tg("answerCallbackQuery", callback_query_id=cb["id"], text=toast)
-    if chat != CHAT_ID or cb["data"].startswith("s:"): return
+    if chat not in CHATS or cb["data"].startswith("s:"): return
     if cb["data"].startswith("l:"): return set_language(chat, "/lang " + cb["data"][2:])
     if cb["data"].startswith("q:"): return ask(chat, row)
     if cb["data"].startswith("f:") or cb["data"] == "five": return ask_five(chat, row)
@@ -430,12 +431,29 @@ def answer(cb):
     if cb["data"].startswith("m:"):
         _, start, end, skip = cb["data"].split(":")
         return send_range(chat, date.fromisoformat(start), date.fromisoformat(end), int(skip))
+    if cb["data"] == "done": return
     _, qid, choice = cb["data"].split(":")
     quiz = quizzes.pop(qid, None)
     if not quiz:
         text = "This question has expired or was already answered. Send /mcq."
     else:
         right, options, why, link, note = quiz
+        picked = int(choice)
+        marks = {right: " ✅"}
+        if picked != right:
+            marks[picked] = " ❌"
+        body = cb["message"].get("text", "")
+        for i, option in enumerate(options):
+            line = f"{'ABCD'[i]}) {option}".strip()
+            body = body.replace(line, line + marks.get(i, ""), 1)
+        name = cb.get("from", {}).get("first_name", "")
+        body += f"\n\n👤 {name} chose {'ABCD'[picked]}"
+        buttons = [[{"text": l + marks.get(i, ""), "callback_data": "done"} for i, l in enumerate("ABCD")]]
+        try:
+            tg("editMessageText", chat_id=chat, message_id=cb["message"]["message_id"], text=body,
+               reply_markup={"inline_keyboard": buttons})
+        except Exception as e:
+            print("could not mark answer:", str(e).replace(TOKEN, "***"), flush=True)
         if int(choice) == right:
             text = f"✅ <b>Correct!</b>\n{html.escape(why)}"
         else:
@@ -856,7 +874,7 @@ def commands():
                 m = u.get("message") or {}
                 chat, text = str(m.get("chat", {}).get("id")), m.get("text", "")
                 doc = m.get("document") or {}
-                if doc.get("mime_type") == "application/pdf" and chat == CHAT_ID:
+                if doc.get("mime_type") == "application/pdf" and chat in CHATS:
                     try:
                         pakshik(chat, doc)
                     except Exception as e:
@@ -864,21 +882,21 @@ def commands():
                         tg("sendMessage", chat_id=chat, text="Couldn't process that PDF. Check the Render log.")
                 elif text.startswith("/id"):
                     tg("sendMessage", chat_id=chat, text=chat)
-                elif text.startswith(("/quiz5", "/mcq")) and chat == CHAT_ID:
+                elif text.startswith(("/quiz5", "/mcq")) and chat in CHATS:
                     quiz_command(chat, text)
-                elif text.startswith("/range") and chat == CHAT_ID:
+                elif text.startswith("/range") and chat in CHATS:
                     range_command(chat, text)
-                elif text.startswith("/saved") and chat == CHAT_ID:
+                elif text.startswith("/saved") and chat in CHATS:
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
                        "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
-                elif text.startswith("/redo") and chat == CHAT_ID:
+                elif text.startswith("/redo") and chat in CHATS:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
                     tg("sendMessage", chat_id=chat, text="Retrying items without notes…")
                     tg("sendMessage", chat_id=chat, text=run())
-                elif chat == CHAT_ID and text.split(" ")[0].split("@")[0] in COMMANDS:
+                elif chat in CHATS and text.split(" ")[0].split("@")[0] in COMMANDS:
                     try:
                         COMMANDS[text.split(" ")[0].split("@")[0]](chat, text)
                     except ValueError as e:
@@ -887,7 +905,7 @@ def commands():
                     except Exception as e:
                         print("command failed:", str(e).replace(TOKEN, "***"), flush=True)
                         tg("sendMessage", chat_id=chat, text="That failed: " + str(e).replace(TOKEN, "***")[:600])
-                elif text.startswith("/now") and chat == CHAT_ID:
+                elif text.startswith("/now") and chat in CHATS:
                     tg("sendMessage", chat_id=chat, text="Fetching…")
                     tg("sendMessage", chat_id=chat, text=run())
         except Exception as e:
