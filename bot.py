@@ -3,6 +3,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urljoin
 from datetime import date, datetime, timedelta, timezone
 import hashlib, calendar, base64
+from difflib import SequenceMatcher
 import requests, feedparser, psycopg
 from bs4 import BeautifulSoup
 
@@ -338,55 +339,100 @@ def pick_note():
         asked.clear(); fresh = rows
     return random.choice(fresh)
 
-def ask(chat, row=None):
-    row = row or pick_note()
-    if not row:
-        return tg("sendMessage", chat_id=chat, text="No notes yet. Send /now first.")
-    link, note = row
-    raw = summarize_raw(
-        SCOPE + "Write one GPSC-style MCQ using only facts in these notes. Return only JSON: "
-        '{"question": "...", "options": ["4 strings"], "answer": 0, "explanation": "..."} '
-        "where answer is the index of the correct option and explanation is 1 or 2 short sentences only about this question.\n\nNOTES:\n" + note)
-    q = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
-    options = q["options"]
-    correct = options[int(q["answer"])]
-    random.shuffle(options)
-    qid = str(time.time_ns())
-    quizzes[qid] = (options.index(correct), options, q["explanation"], link, note)
-    asked.add(link)
-    body = q["question"] + "\n\n" + "\n".join(f"{l}) {o}" for l, o in zip("ABCD", options))
-    buttons = [[{"text": l, "callback_data": f"a:{qid}:{i}"} for i, l in enumerate("ABCD")]]
-    tg("sendMessage", chat_id=chat, text=body, reply_markup={"inline_keyboard": buttons})
+topics, topic_cache, memory_log = {}, {}, []
+NO_REPEAT = 12 * 3600
 
-def ask_five(chat, row=None):
-    rows = [row] if row else []
-    while not row and len(rows) < 5:
-        r = pick_note()
-        if not r or r in rows:
+def recent_questions(chat):
+    """(question, answer) pairs asked in this chat during the last 12 hours."""
+    if DB:
+        db("CREATE TABLE IF NOT EXISTS mcq_log (chat TEXT, question TEXT, answer TEXT, at TIMESTAMPTZ DEFAULT now())")
+        with psycopg.connect(DB) as c:
+            return c.execute("SELECT question, answer FROM mcq_log WHERE chat=%s "
+                             "AND at > now() - interval '12 hours' ORDER BY at", (chat,)).fetchall()
+    return [(q, a) for c, q, a, at in memory_log if c == chat and time.time() - at < NO_REPEAT]
+
+def log_question(chat, question, correct):
+    if DB: db("INSERT INTO mcq_log (chat, question, answer) VALUES (%s,%s,%s)", (chat, question, correct))
+    else: memory_log.append((chat, question, correct, time.time()))
+
+def is_repeat(question, correct, old):
+    same = lambda a, b, limit: SequenceMatcher(None, a.lower(), b.lower()).ratio() > limit
+    return any(same(question, q, 0.8) and same(correct, a, 0.7) for q, a in old)
+
+def make_questions(chat, count, row=None):
+    """Return up to count new questions as (question, options, correct, why, link, note)."""
+    old, found, used = list(recent_questions(chat)), [], []
+    for _ in range(3):
+        rows = [row] if row else []
+        while not row and len(rows) < count:
+            r = pick_note()
+            if not r or r in rows:
+                break
+            rows.append(r)
+            asked.add(r[0])
+        if not rows:
             break
-        rows.append(r)
-        asked.add(r[0])
-    if not rows:
-        return tg("sendMessage", chat_id=chat, text="No notes yet. Send /now or /scheme first.")
-    tg("sendMessage", chat_id=chat, text="🧠 Making 5 questions…")
-    notes = "\n\n".join(f"NOTE {i}:\n{n[:2800]}" for i, (_, n) in enumerate(rows))
-    raw = summarize_raw(
-        SCOPE + "Write exactly 5 GPSC-style MCQs using only facts in these notes, mixing statement-based and direct "
-        "questions. Return only a JSON list: "
-        '[{"note": 0, "question": "...", "options": ["4 strings"], "answer": 0, '
-        '"explanation": "1 or 2 short sentences, only about this question, why the answer is right"}]'
-        "\n\n" + notes)
-    for n, q in enumerate(json.loads(raw[raw.find("["):raw.rfind("]") + 1])[:5], 1):
-        options = q["options"]
-        correct = options[int(q["answer"])]
+        notes = "\n\n".join(f"NOTE {i}:\n{n[:2800]}" for i, (_, n) in enumerate(rows))
+        avoid = "\n".join("- " + q[:150] for q, _a in (old + used)[-30:])
+        raw = summarize_raw(
+            SCOPE + f"Write exactly {count + 2} different GPSC-style MCQs using only facts in these notes, "
+            "mixing statement-based and direct questions. Return only a JSON list: "
+            '[{"note": 0, "question": "...", "options": ["4 strings"], "answer": 0, '
+            '"explanation": "1 or 2 short sentences, only about this question"}]'
+            + (f"\n\nDo not repeat or reword these; test different facts:\n{avoid}" if avoid else "")
+            + "\n\nNOTES:\n" + notes)
+        for q in json.loads(raw[raw.find("["):raw.rfind("]") + 1]):
+            options = q["options"]
+            correct = options[int(q["answer"])]
+            if len(found) == count or is_repeat(q["question"], correct, old + used):
+                continue
+            used.append((q["question"], correct))
+            link, note = rows[min(int(q.get("note", 0)), len(rows) - 1)]
+            found.append((q["question"], options, correct, q["explanation"], link, note))
+        if len(found) == count:
+            break
+    return found
+
+def send_questions(chat, questions, numbered):
+    for n, (question, options, correct, why, link, note) in enumerate(questions, 1):
         random.shuffle(options)
-        link, note = rows[min(int(q.get("note", 0)), len(rows) - 1)]
         qid = str(time.time_ns())
-        quizzes[qid] = (options.index(correct), options, q["explanation"], link, note)
-        body = f"Q{n}. {q['question']}\n\n" + "\n\n".join(f"{l}) {o}" for l, o in zip("ABCD", options))
+        quizzes[qid] = (options.index(correct), options, why, link, note)
+        head = f"Q{n}. " if numbered else ""
+        body = head + question + "\n\n" + "\n\n".join(f"{l}) {o}" for l, o in zip("ABCD", options))
         tg("sendMessage", chat_id=chat, text=body, reply_markup={"inline_keyboard": [[
             {"text": l, "callback_data": f"a:{qid}:{i}"} for i, l in enumerate("ABCD")]]})
-        time.sleep(3)
+        log_question(chat, question, correct)
+        if numbered:
+            time.sleep(3)
+
+NO_NEW = "No new questions left here for now. Try another topic, or /mcq for a random one."
+
+def ask(chat, row=None):
+    questions = make_questions(chat, 1, row)
+    if not questions:
+        return tg("sendMessage", chat_id=chat, text=NO_NEW)
+    send_questions(chat, questions, False)
+
+def ask_five(chat, row=None):
+    tg("sendMessage", chat_id=chat, text="🧠 Making 5 questions…")
+    questions = make_questions(chat, 5, row)
+    if not questions:
+        return tg("sendMessage", chat_id=chat, text=NO_NEW)
+    send_questions(chat, questions, True)
+
+def next_quiz(chat, make):
+    """Stay on this chat's chosen topic; random notes if none is chosen."""
+    try:
+        topic = topics.get(chat)
+        if not topic:
+            return make(chat)
+        row = topic_row(chat, topic)
+        if row:
+            make(chat, row)
+    except Exception as e:
+        print("quiz failed:", str(e).replace(TOKEN, "***"), flush=True)
+        tg("sendMessage", chat_id=chat, text="Couldn't make the quiz. Try again later.")
 
 def topic_row(chat, topic):
     """Make a note on the asked topic, so the MCQ buttons work on it."""
@@ -401,6 +447,8 @@ def topic_row(chat, topic):
         else:
             pool = SCHEMES
         topic = random.choice(pool)
+    if topic.lower() in topic_cache:
+        return topic_cache[topic.lower()]
     tg("sendMessage", chat_id=chat, text=f"📚 Preparing MCQ on {topic}…")
     prompt = (STYLE + f"Give the exam facts on '{topic}'. If it is about another state's scheme, "
               "reply only OUT OF SCOPE in English.")
@@ -416,20 +464,16 @@ def topic_row(chat, topic):
     link = "https://www.google.com/search?q=" + requests.utils.quote(topic)
     note = f"📌 <b>{html.escape(topic)}</b>\n\n{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
     save_note(link, note)
+    topic_cache[topic.lower()] = link, note
     return link, note
 
 def quiz_command(chat, text):
     command, _, topic = text.partition(" ")
-    make = ask_five if command.startswith("/quiz5") else ask
-    try:
-        if not topic.strip():
-            return make(chat)
-        row = topic_row(chat, topic.strip())
-        if row:
-            make(chat, row)
-    except Exception as e:
-        print("quiz failed:", str(e).replace(TOKEN, "***"), flush=True)
-        tg("sendMessage", chat_id=chat, text="Couldn't make the quiz. Try again later.")
+    if topic.strip():
+        topics[chat] = topic.strip()
+    else:
+        topics.pop(chat, None)  # plain /mcq goes back to random
+    next_quiz(chat, ask_five if command.startswith("/quiz5") else ask)
 
 def answer(cb):
     chat = str(cb["message"]["chat"]["id"])
@@ -443,8 +487,9 @@ def answer(cb):
     if chat not in CHATS or cb["data"].startswith("s:"): return
     if cb["data"].startswith("l:"): return set_language(chat, "/lang " + cb["data"][2:])
     if cb["data"].startswith("q:"): return ask(chat, row)
-    if cb["data"].startswith("f:") or cb["data"] == "five": return ask_five(chat, row)
-    if cb["data"] == "next": return ask(chat)
+    if cb["data"].startswith("f:"): return ask_five(chat, row)
+    if cb["data"] == "next": return next_quiz(chat, ask)
+    if cb["data"] == "five": return next_quiz(chat, ask_five)
     if cb["data"].startswith("r:"):
         days = int(cb["data"][2:])
         return send_range(chat, today() - timedelta(days=days - 1), today())
