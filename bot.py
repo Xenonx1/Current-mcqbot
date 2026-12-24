@@ -121,12 +121,23 @@ def article(link):
     return r.text[:20000]
 
 def rich(text):
-    out = html.escape(str(text))
+    links = []
+    def hide(m):
+        url = m.group("url") or m.group("bare")
+        url = url.rstrip(".,;:")
+        tail = (m.group("bare") or "")[len(url):] if m.group("bare") else ""
+        label = m.group("label") or url.split("/")[2].replace("www.", "")
+        links.append(f'<a href="{html.escape(url)}">{html.escape(label)}</a>')
+        return f"\x00{len(links) - 1}\x00{tail}"
+    text = re.sub(r"\[(?P<label>[^\]\n]+)\]\((?P<url>https?://[^\s)]+)\)|(?P<bare>https?://[^\s<>()\]]+)",
+                  hide, str(text))
+    out = html.escape(text)
     out = re.sub(r"\*\*\s*`([^`\n]+)`\s*\*\*", r"`\1`", out)  # mono cannot sit inside bold
     out = re.sub(r"(?m)^#{1,4}\s*(.+)$", r"<b><u>\1</u></b>", out)
     out = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", out)
     out = re.sub(r"\+\+(.+?)\+\+", r"<u>\1</u>", out)
-    return re.sub(r"`([^`\n]+)`", r"<code>\1</code>", out)
+    out = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", out)
+    return re.sub(r"\x00(\d+)\x00", lambda m: links[int(m.group(1))], out)
 
 def summarize(text):
     raw = summarize_raw(PROMPT + text)
@@ -434,13 +445,14 @@ def tavily_answer(prompt, queries):
     """Search the web, then let Gemini write ONLY from what was found."""
     if not TAVILY_KEY:
         raise RuntimeError("TAVILY_API_KEY is not set")
-    pages = {}
+    pages, titles = {}, {}
     for q in queries:
         r = requests.post("https://api.tavily.com/search",
             headers={"Authorization": f"Bearer {TAVILY_KEY}"},
             json={"query": q, "max_results": 5, "include_raw_content": True}, timeout=60)
         r.raise_for_status()
         for x in r.json()["results"]:
+            titles[x["url"]] = re.sub(r"[\[\]\n]", " ", x.get("title") or "Source")[:90]
             pages[x["url"]] = (x.get("raw_content") or x.get("content") or "")[:6000]
     if not pages:
         raise RuntimeError("search returned nothing")
@@ -448,7 +460,7 @@ def tavily_answer(prompt, queries):
     body = summarize_raw(prompt + "\nUse ONLY the sources below, not your memory. Prefer government (.gov.in) "
                          "sources. If a detail is missing or sources disagree, say 'not confirmed'.\n\n" + sources)
     links = sorted(pages, key=lambda u: ".gov.in" not in u)[:4]
-    return body + "\n\n🔗 Sources checked:\n" + "\n".join(links)
+    return body + "\n\n🔗 Sources checked:\n" + "\n".join(f"📄 [{titles[u]}]({u})" for u in links)
 
 def send_long(chat, text, markup=None):
     text = re.sub(r"(?m)^\s*[•*-]\s+", "🔹 ", text)
@@ -568,7 +580,32 @@ def day_command(chat, text):
                 + summarize_raw(prompt))
     send_long(chat, body)
 
-COMMANDS = {"/lang": set_language, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+def learn_command(chat, text):
+    topic = text.partition(" ")[2].strip()
+    if not topic:
+        return tg("sendMessage", chat_id=chat, text="Use: /learn Fundamental Rights")
+    tg("sendMessage", chat_id=chat, text=f"📚 Preparing {topic}…")
+    prompt = (STYLE + f"Teach the topic '{topic}' to a GPSC student from the basics: simple meaning; background "
+              "and history; main features; important articles, years, numbers and persons; Gujarat link if any; "
+              "recent developments; common exam traps; quick revision points. "
+              "Write references as [page title](url).")
+    warning = ""
+    try:
+        body = grounded(prompt, [f"{topic} explained India GPSC UPSC", f"{topic} official government",
+                                 f"{topic} latest {today().year}", f"{topic} Gujarat"])
+    except Exception as e:
+        print("search unavailable:", e, flush=True)
+        warning = "⚠️ Not checked by live search. Verify before memorising.\n\n"
+        body = summarize_raw(prompt.replace("Write references as [page title](url).", ""))
+    link = "https://www.google.com/search?q=" + requests.utils.quote(topic)
+    save_note(link, f"📌 <b>{html.escape(topic)}</b>\n\n{html.escape(warning)}"
+                    f"{rich(body[:2800].rsplit(chr(10), 1)[0])}")
+    send_long(chat, f"📌 **{topic}**\n\n{warning}{body}", {"inline_keyboard": [
+        [{"text": "📝 MCQ", "callback_data": "q:" + key(link)},
+         {"text": "🧠 5 MCQs", "callback_data": "f:" + key(link)}],
+        [{"text": "🔖 Save", "callback_data": "s:" + key(link)}]]})
+
+COMMANDS = {"/learn": learn_command, "/lang": set_language, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
 def pakshik(chat, doc):
     if doc.get("file_size", 0) > 20 * 1024 * 1024:
@@ -708,7 +745,7 @@ def commands():
                 elif text.startswith("/saved") and chat == CHAT_ID:
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
-                    tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq - practice\n/quiz5 - 5 MCQs\n"
+                    tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq - practice\n/quiz5 - 5 MCQs\n/learn - teach a topic\n"
                        "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat == CHAT_ID:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
