@@ -235,6 +235,8 @@ def gemini(prompt):
     return "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"]).strip()
 
 def tg(method, **data):
+    if "text" in data:
+        data["text"] = re.sub(r"[ \t]*【[^】\n]*】", "", data["text"])
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/{method}", json=data, timeout=70)
     r.raise_for_status()
     return r.json()["result"]
@@ -318,7 +320,7 @@ def ask(chat, row=None):
     raw = summarize_raw(
         "Write one GPSC-style MCQ using only facts in these notes, in the same language as the notes. Return only JSON: "
         '{"question": "...", "options": ["4 strings"], "answer": 0, "explanation": "..."} '
-        "where answer is the index of the correct option.\n\nNOTES:\n" + note)
+        "where answer is the index of the correct option and explanation is 1 or 2 short sentences only about this question.\n\nNOTES:\n" + note)
     q = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
     options = q["options"]
     correct = options[int(q["answer"])]
@@ -346,7 +348,7 @@ def ask_five(chat, row=None):
         "Write exactly 5 GPSC-style MCQs using only facts in these notes, mixing statement-based and direct "
         "questions, in the same language as the notes. Return only a JSON list: "
         '[{"note": 0, "question": "...", "options": ["4 strings"], "answer": 0, '
-        '"explanation": "teach in 3 to 5 easy sentences why the answer is right and the others are wrong"}]'
+        '"explanation": "1 or 2 short sentences, only about this question, why the answer is right"}]'
         "\n\n" + notes)
     for n, q in enumerate(json.loads(raw[raw.find("["):raw.rfind("]") + 1])[:5], 1):
         options = q["options"]
@@ -389,8 +391,8 @@ def answer(cb):
         if int(choice) == right:
             text = f"✅ <b>Correct!</b>\n{html.escape(why)}"
         else:
-            text = (f"❌ <b>Wrong.</b> Answer: <b>{'ABCD'[right]}) {html.escape(options[right])}</b>\n"
-                    f"{html.escape(why)}\n\n📖 <b>Revise</b>\n{fmt(note)}\n\n{html.escape(link)}")
+            text = (f"❌ <b>Wrong.</b> Answer: <b>{'ABCD'[right]}) {html.escape(options[right])}</b>\n\n"
+                    f"{html.escape(why)}")
     tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
        reply_markup={"inline_keyboard": [[{"text": "Next question ▶", "callback_data": "next"}],
                                          [{"text": "🧠 5 MCQs", "callback_data": "five"}]]})
@@ -410,7 +412,7 @@ STYLE = ("You are a GPSC exam coach. Be DETAILED and complete: give every useful
          "### emoji title, then sections with one fact per line, each line starting with a fitting emoji. "
          "Include only fields that apply; do not add empty or irrelevant fields. Put dates and numbers in "
          "`backticks`, key names in **bold**, the most asked fact in ++double plus++. Never nest marks. "
-         "No tables, no JSON, no intro. Never guess: write 'not confirmed'. ")
+         "For comparisons (class-wise benefits, old vs new, similar schemes or concepts) add a Markdown table with at most 3 columns and short cells, a header row and no blank lines inside it. No JSON, no intro. Never guess: write 'not confirmed'. ")
 
 def groq_search(prompt):
     last = None
@@ -462,7 +464,43 @@ def tavily_answer(prompt, queries):
     links = sorted(pages, key=lambda u: ".gov.in" not in u)[:4]
     return body + "\n\n🔗 Sources checked:\n" + "\n".join(f"📄 [{titles[u]}]({u})" for u in links)
 
+TABLE = re.compile(r"(?:^[ \t]*\|.*\|[ \t]*(?:\n|$)){2,}", re.M)
+
+def table_rows(block):
+    rows = [[c.strip() for c in line.strip().strip("|").split("|")] for line in block.strip().split("\n")]
+    return [r for r in rows if not all(re.fullmatch(r":?-{2,}:?|", c) for c in r)]
+
+def flatten(text):  # table as a plain list, for saved notes and as a fallback
+    def cards(m):
+        head, *rows = table_rows(m.group(0))
+        return "".join("🔹 " + " | ".join(f"{h}: {c}" for h, c in zip(head, r)) + "\n" for r in rows)
+    return TABLE.sub(cards, text)
+
 def send_long(chat, text, markup=None):
+    segments, last = [], 0
+    for m in TABLE.finditer(text):
+        segments += [(False, text[last:m.start()]), (True, m.group(0))]
+        last = m.end()
+    segments.append((False, text[last:]))
+    segments = [(t, x) for t, x in segments if x.strip()]
+    for i, (is_table, part) in enumerate(segments):
+        end = markup if i == len(segments) - 1 else None
+        if not is_table:
+            send_text(chat, part, end)
+            continue
+        cells = "".join(
+            "<tr>" + "".join(f"<{tag}>{rich(c)}</{tag}>" for c in row) + "</tr>"
+            for n, row in enumerate(table_rows(part)) for tag in ["th" if n == 0 else "td"])
+        try:
+            extra = {"reply_markup": end} if end else {}
+            tg("sendRichMessage", chat_id=chat,
+               rich_message={"html": f"<table bordered striped>{cells}</table>"}, **extra)
+            time.sleep(3)
+        except Exception as e:
+            print("table failed:", str(e).replace(TOKEN, "***"), flush=True)
+            send_text(chat, flatten(part), end)
+
+def send_text(chat, text, markup=None):
     text = re.sub(r"(?m)^\s*[•*-]\s+", "🔹 ", text)
     text = re.sub(r"\n\s*\n?", "\n\n", text.strip())  # one blank line between lines
     chunks, current = [], ""
@@ -553,7 +591,7 @@ def scheme_command(chat, text):
         checked, body = False, summarize_raw(prompt)
     warning = "" if checked else "⚠️ Not checked by live search. Confirm on the official site.\n\n"
     link = "https://www.google.com/search?q=" + requests.utils.quote(name + " official site")
-    note = f"📌 <b>{html.escape(name)}</b>\n\n{html.escape(warning)}{rich(body[:2800].rsplit(chr(10), 1)[0])}"
+    note = f"📌 <b>{html.escape(name)}</b>\n\n{html.escape(warning)}{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
     save_note(link, note)
     markup = {"inline_keyboard": [
         [{"text": "📝 MCQ on this scheme", "callback_data": "q:" + key(link)},
@@ -599,7 +637,7 @@ def learn_command(chat, text):
         body = summarize_raw(prompt.replace("Write references as [page title](url).", ""))
     link = "https://www.google.com/search?q=" + requests.utils.quote(topic)
     save_note(link, f"📌 <b>{html.escape(topic)}</b>\n\n{html.escape(warning)}"
-                    f"{rich(body[:2800].rsplit(chr(10), 1)[0])}")
+                    f"{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}")
     send_long(chat, f"📌 **{topic}**\n\n{warning}{body}", {"inline_keyboard": [
         [{"text": "📝 MCQ", "callback_data": "q:" + key(link)},
          {"text": "🧠 5 MCQs", "callback_data": "f:" + key(link)}],
