@@ -221,7 +221,7 @@ def gemini(prompt):
         headers={"x-goog-api-key": GEMINI_KEY},
         json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=60)
     r.raise_for_status()
-    return r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+    return "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"]).strip()
 
 def tg(method, **data):
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/{method}", json=data, timeout=70)
@@ -361,11 +361,12 @@ INDIA_SCHEMES = ["PM-KISAN", "Ayushman Bharat PM-JAY", "PM Awas Yojana", "Jal Je
     "PM Vishwakarma", "PM Surya Ghar Muft Bijli Yojana", "Poshan Abhiyaan", "Atal Pension Yojana"]
 SCHEMES = GUJARAT_SCHEMES + INDIA_SCHEMES
 memory_state = {}
-STYLE = ("Use easy words. Start each section with a line like ### 🎯 Heading, then short bullets starting with •. "
-         "Put dates, amounts and numbers in `backticks`, key names in **bold**, the most asked fact in ++double plus++. "
-         "Never put one mark inside another. A blank line between sections. No tables, no JSON, no intro. Never guess: write 'not confirmed' instead. ")
-
-TAVILY_KEY = os.getenv("TAVILY_API_KEY")
+STYLE = ("Use easy words. Start each entry with a heading line like ### 🗓 date: name. Then ONE detail per line, "
+         "each starting with a fitting emoji instead of a bullet: 📅 first observed or date, 👤 by whom, "
+         "🎯 aim, 🏷 theme, 🏛 post or department, 🔢 number, 🔁 successor to, ⏳ term, ✅ eligibility, "
+         "🎁 benefits, 💰 money, 📝 how to apply, ⭐ exam fact. Never join details with semicolons. "
+         "Put dates and numbers in `backticks`, key names in **bold**, the most asked fact in ++double plus++. "
+         "Never put one mark inside another. No tables, no JSON, no intro. Never guess: write 'not confirmed'. ")
 
 def grounded(prompt, queries):
     """Search the web, then let Gemini write ONLY from what was found."""
@@ -384,18 +385,12 @@ def grounded(prompt, queries):
     sources = "\n\n".join(f"SOURCE {u}\n{t}" for u, t in pages.items())
     body = summarize_raw(prompt + "\nUse ONLY the sources below, not your memory. Prefer government (.gov.in) "
                          "sources. If a detail is missing or sources disagree, say 'not confirmed'.\n\n" + sources)
-    if GROQ_KEY:
-        try:
-            check = groq("Compare the ANSWER with the SOURCES. List at most 5 facts that are wrong or not "
-                         "supported, with the correction. If none, say no problems found in the excerpts.\n\n"
-                         f"ANSWER:\n{body[:5000]}\n\nSOURCES:\n{sources[:10000]}" + lang_rule(""))
-            body += "\n\n⚖️ Second AI check:\n\n" + check
-        except Exception as e:
-            print("second check failed:", e, flush=True)
     links = sorted(pages, key=lambda u: ".gov.in" not in u)[:4]
     return body + "\n\n🔗 Sources checked:\n" + "\n".join(links)
 
 def send_long(chat, text, markup=None):
+    text = re.sub(r"(?m)^\s*[•*-]\s+", "🔹 ", text)
+    text = re.sub(r"\n\s*\n?", "\n\n", text.strip())  # one blank line between lines
     chunks, current = [], ""
     for line in text.split("\n"):
         if current and len(current) + len(line) > 3000:
