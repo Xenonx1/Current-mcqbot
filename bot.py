@@ -475,10 +475,60 @@ def quiz_command(chat, text):
         topics.pop(chat, None)  # plain /mcq goes back to random
     next_quiz(chat, ask_five if command.startswith("/quiz5") else ask)
 
+votes, showing = {}, set()
+EXPLAIN_SECONDS = 25
+
+def hide_explanation(chat, message_id, qid):
+    showing.discard(qid)
+    try:
+        tg("deleteMessage", chat_id=chat, message_id=message_id)
+    except Exception as e:
+        print("could not delete explanation:", str(e).replace(TOKEN, "***"), flush=True)
+
+def quiz_tap(cb, chat):
+    """Everyone answers once; the explanation is shown only on request, then deleted."""
+    kind, qid, *rest = cb["data"].split(":")
+    quiz = quizzes.get(qid)
+    def toast(text=""):
+        tg("answerCallbackQuery", callback_query_id=cb["id"], text=text)
+    if not quiz:
+        return toast("This question has expired. Send /mcq.")
+    right, options, why, link, note = quiz
+    picks = votes.setdefault(qid, {})
+    user = cb["from"]["id"]
+    if kind == "v":
+        if user not in picks:
+            return toast("Answer first, then open the explanation.")
+        if qid in showing:
+            return toast("The explanation is already on screen.")
+        toast()
+        text = (f"💡 <b>Answer: {'ABCD'[right]}) {html.escape(options[right])}</b>\n\n{html.escape(why)}\n\n"
+                f"<i>⏳ Disappears in {EXPLAIN_SECONDS} seconds</i>")
+        sent = tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
+                  reply_parameters={"message_id": cb["message"]["message_id"]})
+        showing.add(qid)
+        threading.Timer(EXPLAIN_SECONDS, hide_explanation, (chat, sent["message_id"], qid)).start()
+        return
+    if user in picks:
+        return toast(f"You already chose {'ABCD'[picks[user][1]]}.")
+    choice = int(rest[0])
+    picks[user] = (cb["from"].get("first_name", ""), choice)
+    toast("✅ Correct!" if choice == right else "❌ Wrong")
+    question = cb["message"].get("text", "").split("\n\n👥")[0]
+    results = "\n".join(f"{n}: {'ABCD'[c]} {'✅' if c == right else '❌'}" for n, c in picks.values())
+    buttons = [[{"text": l, "callback_data": f"a:{qid}:{i}"} for i, l in enumerate("ABCD")],
+               [{"text": "💡 Explanation", "callback_data": f"v:{qid}"}],
+               [{"text": "Next question ▶", "callback_data": "next"},
+                {"text": "🧠 5 MCQs", "callback_data": "five"}]]
+    tg("editMessageText", chat_id=chat, message_id=cb["message"]["message_id"],
+       text=f"{question}\n\n👥 Responses\n{results}"[:4096], reply_markup={"inline_keyboard": buttons})
+
 def answer(cb):
     chat = str(cb["message"]["chat"]["id"])
     row = find_note(cb["data"][2:]) if cb["data"][:2] in ("q:", "s:", "f:") else None
     toast = ""
+    if chat in CHATS and cb["data"].startswith(("a:", "v:")):
+        return quiz_tap(cb, chat)
     if chat in CHATS and cb["data"].startswith("s:") and row:
         if DB: db("INSERT INTO saved VALUES (%s) ON CONFLICT DO NOTHING", (row[0],))
         else: memory_saved.add(row[0])
