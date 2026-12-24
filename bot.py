@@ -444,8 +444,12 @@ def send_long(chat, text, markup=None):
     chunks.append(current)
     for i, chunk in enumerate(chunks):
         extra = {"reply_markup": markup} if markup and i == len(chunks) - 1 else {}
-        tg("sendMessage", chat_id=chat, text=rich(chunk.strip()), parse_mode="HTML",
-           link_preview_options={"is_disabled": True}, **extra)
+        try:
+            tg("sendMessage", chat_id=chat, text=rich(chunk.strip()), parse_mode="HTML",
+               link_preview_options={"is_disabled": True}, **extra)
+        except Exception as e:
+            print("formatted send failed, sending plain:", str(e).replace(TOKEN, "***"), flush=True)
+            tg("sendMessage", chat_id=chat, text=chunk.strip()[:4000], **extra)
         time.sleep(3)
 
 def dates(text, back, ahead):
@@ -695,7 +699,7 @@ def commands():
                            text=f"Use DD-MM-YYYY DD-MM-YYYY, up to 31 days. ({e})")
                     except Exception as e:
                         print("command failed:", str(e).replace(TOKEN, "***"), flush=True)
-                        tg("sendMessage", chat_id=chat, text="That failed. Try again in a minute.")
+                        tg("sendMessage", chat_id=chat, text="That failed: " + str(e).replace(TOKEN, "***")[:600])
                 elif text.startswith("/now") and chat == CHAT_ID:
                     tg("sendMessage", chat_id=chat, text="Fetching…")
                     tg("sendMessage", chat_id=chat, text=run())
