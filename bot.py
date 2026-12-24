@@ -2,7 +2,7 @@ import os, re, time, html, json, random, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urljoin
 from datetime import date, datetime, timedelta, timezone
-import hashlib, calendar
+import hashlib, calendar, base64
 import requests, feedparser, psycopg
 from bs4 import BeautifulSoup
 
@@ -246,7 +246,7 @@ def ask(chat, row=None):
         return tg("sendMessage", chat_id=chat, text="No notes yet. Send /now first.")
     link, note = row
     raw = summarize_raw(
-        "Write one GPSC-style MCQ using only facts in these notes. Return only JSON: "
+        "Write one GPSC-style MCQ using only facts in these notes, in the same language as the notes. Return only JSON: "
         '{"question": "...", "options": ["4 strings"], "answer": 0, "explanation": "..."} '
         "where answer is the index of the correct option.\n\nNOTES:\n" + note)
     q = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
@@ -419,7 +419,51 @@ def scheme_command(chat, text):
          {"text": "🔖 Save", "callback_data": "s:" + key(link)}]]}
     send_long(chat, f"📌 **{name}**\n\n{warning}{body}", markup)
 
-COMMANDS = {"/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+def day_command(chat, text):
+    name = text.partition(" ")[2].strip()
+    if not name:
+        return tg("sendMessage", chat_id=chat, text="Use: /day Indian Navy Day")
+    year = today().year
+    tg("sendMessage", chat_id=chat, text=f"Checking {name}…")
+    prompt = (STYLE + f"Explain '{name}' for GPSC: date; theme for {year} with English meaning; first observed; "
+              "started by whom; why that date. If sources give different themes, list each and say which "
+              "official source, if any, supports it.")
+    send_long(chat, grounded(prompt, [f"{name} {year} theme", f"{name} {year} theme PIB official",
+                                      f"{name} history first observed"]))
+
+COMMANDS = {"/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+
+def pakshik(chat, doc):
+    if doc.get("file_size", 0) > 20 * 1024 * 1024:
+        return tg("sendMessage", chat_id=chat, text="PDF is over 20 MB. Compress or split it and send again.")
+    tg("sendMessage", chat_id=chat, text="📖 PDF વાંચી રહ્યો છું… થોડી મિનિટ લાગી શકે.")
+    path = tg("getFile", file_id=doc["file_id"])["file_path"]
+    pdf = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=120)
+    pdf.raise_for_status()
+    prompt = ("This is an issue of Gujarat Pakshik magazine. Pick up to 15 items most useful for GPSC "
+              "(schemes, policies, projects, awards, numbers, places, culture). Skip greetings and political "
+              "praise. Write in simple Gujarati. Use only facts printed in the PDF. Return only a JSON list: "
+              '[{"title": "...", "page": 1, "points": ["3 to 5 facts"], "why": "exam relevance"}]')
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI_KEY},
+        json={"contents": [{"parts": [
+            {"inline_data": {"mime_type": "application/pdf", "data": base64.b64encode(pdf.content).decode()}},
+            {"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"}}, timeout=300)
+    r.raise_for_status()
+    items = json.loads("".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"]))
+    for i, d in enumerate(items[:15]):
+        points = "\n\n".join("🔹 " + html.escape(str(p)[:350]) for p in d["points"][:5])
+        note = (f"📌 <b>{html.escape(d['title'][:200])}</b>\n📖 ગુજરાત પાક્ષિક, PDF page {int(d.get('page', 0))}"
+                f"\n\n{points}\n\n🎯 {html.escape(d.get('why', '')[:300])}")
+        link = f"https://gujaratinformation.gujarat.gov.in/#{doc['file_unique_id']}-{i}"
+        save_note(link, note)
+        tg("sendMessage", chat_id=chat, text=note, parse_mode="HTML", reply_markup={"inline_keyboard": [[
+            {"text": "📝 MCQ", "callback_data": "q:" + key(link)},
+            {"text": "🔖 Save", "callback_data": "s:" + key(link)}]]})
+        time.sleep(3)
+    tg("sendMessage", chat_id=chat, text=f"✅ {len(items[:15])} notes saved.")
 
 def run():
     if not lock.acquire(blocking=False):
@@ -508,7 +552,14 @@ def commands():
                     continue
                 m = u.get("message") or {}
                 chat, text = str(m.get("chat", {}).get("id")), m.get("text", "")
-                if text.startswith("/id"):
+                doc = m.get("document") or {}
+                if doc.get("mime_type") == "application/pdf" and chat == CHAT_ID:
+                    try:
+                        pakshik(chat, doc)
+                    except Exception as e:
+                        print("pdf failed:", str(e).replace(TOKEN, "***"), flush=True)
+                        tg("sendMessage", chat_id=chat, text="Couldn't process that PDF. Check the Render log.")
+                elif text.startswith("/id"):
                     tg("sendMessage", chat_id=chat, text=chat)
                 elif text.startswith("/mcq") and chat == CHAT_ID:
                     ask(chat)
@@ -518,7 +569,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq - practice\n"
-                       "/range - notes by date\n/days - important days\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat == CHAT_ID:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
