@@ -491,7 +491,7 @@ def checked(questions, notes):
     passed = {int(i) for i in json.loads(raw[raw.find("["):raw.rfind("]") + 1])}
     return [q for i, q in enumerate(questions) if i in passed]
 
-def make_questions(chat, count, row=None):
+def make_questions(chat, count, row=None, scope=SCOPE):
     """Return up to count new questions as (question, options, correct, why, link, note).
     row is one (link, note) pair, a list of them, or None for random saved notes."""
     old, found, used = list(recent_questions(chat)), [], []
@@ -509,7 +509,7 @@ def make_questions(chat, count, row=None):
         avoid = "\n".join("- " + q[:150] for q, _a in (old + used)[-30:])
         patterns = [next_pattern(chat) for _ in range(count + 2)]
         raw = summarize_raw(
-            SCOPE + f"Write exactly {count + 2} different GPSC-style MCQs using only facts in these notes. "
+            scope + f"Write exactly {count + 2} different GPSC-style MCQs using only facts in these notes. "
             f"Spread the questions evenly across all the notes. "
             f"Difficulty level {level['value']} of 7, {LEVELS[level['value']]}. "
             + pattern_rules(patterns) +
@@ -878,6 +878,9 @@ def quiz_tap(cb, chat):
                 {"text": "👥 Responses", "callback_data": f"w:{qid}"}],
                [{"text": "Next question ▶", "callback_data": "next"},
                 {"text": "🧠 5 MCQs", "callback_data": "five"}]]
+    if note == "exam":
+        buttons[-1] = [{"text": "Next exam question ▶", "callback_data": "enext"},
+                       {"text": "🧠 5 exam MCQs", "callback_data": "efive"}]
     tg("editMessageText", chat_id=chat, message_id=cb["message"]["message_id"],
        text=f"{question}\n\n👥 Answered: {names}"[:4096], reply_markup={"inline_keyboard": buttons})
 
@@ -921,6 +924,8 @@ def answer(cb):
     tg("answerCallbackQuery", callback_query_id=cb["id"], text=toast)
     if chat not in CHATS or cb["data"].startswith("s:"): return
     if cb["data"].startswith("d:"): return set_level(chat, "/level " + cb["data"][2:])
+    if cb["data"][:2] in ("t:", "y:"): return toggle_item(chat, cb)
+    if cb["data"] in ("enext", "efive"): return exam_quiz(chat, 1 if cb["data"] == "enext" else 5)
     if cb["data"].startswith("g:"): return set_repeat(chat, "/repeat " + cb["data"][2:])
     if cb["data"].startswith("x:"): return revise_command(chat, "/revise " + cb["data"][2:])
     if cb["data"].startswith("l:"): return set_language(chat, "/lang " + cb["data"][2:])
@@ -1051,13 +1056,16 @@ def tavily_answer(prompt, queries):
                 pages[x["url"]] = (x.get("raw_content") or x.get("content") or "")[:6000]
             if good:
                 break
+    for url, title, text in site_pages(queries[0]):
+        pages[url], titles[url] = text, title
     if not pages:
         raise RuntimeError("no trusted source found")
     ordered = sorted(pages, key=lambda u: not official(u))
     sources = "\n\n".join(f"SOURCE {u}\n{pages[u]}" for u in ordered)
     body = summarize_raw(prompt + "\nUse ONLY the sources below, not your memory. When they disagree, official "
                          "(.gov.in) sources win; if there is no official one, leave that detail out.\n\n" + sources)
-    return body + "\n\n🔗 Sources checked:\n" + "\n".join(f"📄 [{titles[u]}]({u})" for u in ordered[:4])
+    return body + "\n\n🔗 Sources checked:\n" + "\n".join(f"📄 [{titles[u]}]({u})" for u in ordered[:6] if u.startswith("http")) \
+        + "".join(f"\n📄 {titles[u]} (your PDF)" for u in ordered if u.startswith("file:"))
 
 TABLE = re.compile(r"(?:^[ \t]*\|.*\|[ \t]*(?:\n|$)){2,}", re.M)
 
@@ -1232,7 +1240,281 @@ def learn_command(chat, text):
          {"text": "🧠 5 MCQs", "callback_data": "f:" + key(link)}],
         [{"text": "🔖 Save", "callback_data": "s:" + key(link)}]]})
 
-COMMANDS = {"/repeat": set_repeat, "/revise": revise_command, "/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+# ---------- your own sources, syllabus and /exammcq ----------
+my_items, attached, page_cache, exam_decks, exam_notes = {}, {"doc": None}, {}, {}, {}
+EXAM_LIKE = "GPSC, GSSSB, UPSC or similar Indian government exams"
+
+def items_table():
+    db("CREATE TABLE IF NOT EXISTS my_items (id TEXT PRIMARY KEY, kind TEXT, name TEXT, data TEXT, "
+       "active BOOLEAN DEFAULT TRUE)")
+
+def items(kind, active_only=False):
+    if DB:
+        items_table()
+        with psycopg.connect(DB) as c:
+            rows = c.execute("SELECT id, name, data, active FROM my_items WHERE kind=%s ORDER BY name",
+                             (kind,)).fetchall()
+        found = [{"id": i, "name": n, "data": json.loads(d), "active": a} for i, n, d, a in rows]
+    else:
+        found = sorted((v for v in my_items.values() if v["kind"] == kind), key=lambda v: v["name"])
+    return [x for x in found if x["active"] or not active_only]
+
+def put_item(kind, name, data):
+    ident = key(kind + name.lower())
+    if DB:
+        items_table()
+        db("INSERT INTO my_items VALUES (%s,%s,%s,%s,TRUE) ON CONFLICT (id) DO UPDATE SET "
+           "data = EXCLUDED.data, active = TRUE", (ident, kind, name, json.dumps(data, ensure_ascii=False)))
+    else:
+        my_items[ident] = {"id": ident, "kind": kind, "name": name, "data": data, "active": True}
+
+def tick_buttons(kind, prefix):
+    return {"inline_keyboard": [[{"text": ("✅ " if x["active"] else "⬜ ") + x["name"][:40],
+                                  "callback_data": f"{prefix}:{x['id']}"}] for x in items(kind)]}
+
+def toggle_item(chat, cb):
+    prefix, ident = cb["data"].split(":")
+    if DB:
+        db("UPDATE my_items SET active = NOT active WHERE id=%s", (ident,))
+    elif ident in my_items:
+        my_items[ident]["active"] = not my_items[ident]["active"]
+    tg("editMessageReplyMarkup", chat_id=chat, message_id=cb["message"]["message_id"],
+       reply_markup=tick_buttons("site" if prefix == "t" else "syllabus", prefix))
+
+def remove_item(chat, text):
+    command, _, name = text.partition(" ")
+    kind = "syllabus" if "syllabus" in command else "site"
+    hit = [x for x in items(kind) if x["name"].lower() == name.strip().lower()]
+    if not hit:
+        return tg("sendMessage", chat_id=chat, text=f"Write the exact name, like: {command} My Name")
+    if DB: db("DELETE FROM my_items WHERE id=%s", (hit[0]["id"],))
+    else: my_items.pop(hit[0]["id"], None)
+    tg("sendMessage", chat_id=chat, text=f"Removed {hit[0]['name']}.")
+
+def parse_json(raw, open_, close):
+    return json.loads(raw[raw.find(open_):raw.rfind(close) + 1])
+
+def pdf_bytes(doc):
+    if doc.get("file_size", 0) > 20 * 1024 * 1024:
+        raise RuntimeError("PDF is over 20 MB. Split it and send again.")
+    path = tg("getFile", file_id=doc["file_id"])["file_path"]
+    r = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=120)
+    r.raise_for_status()
+    return r.content
+
+def pdf_ask(data, prompt):
+    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI_KEY},
+        json={"contents": [{"parts": [
+            {"inline_data": {"mime_type": "application/pdf", "data": base64.b64encode(data).decode()}},
+            {"text": prompt}]}], "generationConfig": {"maxOutputTokens": 32768}}, timeout=300)
+    r.raise_for_status()
+    return "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"]).strip()
+
+def read_url(url):
+    """Text of a web page, RSS feed or online PDF."""
+    if url in page_cache and time.time() - page_cache[url][0] < 3600:
+        return page_cache[url][1]
+    text = ""
+    try:
+        r = get(url)
+        if "pdf" in r.headers.get("content-type", "") or url.lower().endswith(".pdf"):
+            text = pdf_ask(r.content, "Write out the facts in this PDF as plain text.")
+        else:
+            feed = feedparser.parse(r.content)
+            if feed.entries:
+                text = "\n".join(f"{e.get('title', '')}. {e.get('summary', '')}" for e in feed.entries[:40])
+                text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+            else:
+                text = BeautifulSoup(r.content, "html.parser").get_text(" ", strip=True)
+    except Exception as e:
+        print("could not open", url, str(e)[:200], flush=True)
+    if len(text) < 200 and TAVILY_KEY:  # some sites refuse the server; ask the search service
+        try:
+            r = requests.post("https://api.tavily.com/extract", headers={"Authorization": f"Bearer {TAVILY_KEY}"},
+                              json={"urls": [url]}, timeout=60)
+            r.raise_for_status()
+            text = " ".join(x.get("raw_content") or "" for x in r.json()["results"]) or text
+        except Exception as e:
+            print("extract failed:", str(e)[:200], flush=True)
+    page_cache[url] = time.time(), text[:30000]
+    return text[:30000]
+
+def web_search(query, limit=4, **extra):
+    r = requests.post("https://api.tavily.com/search", headers={"Authorization": f"Bearer {TAVILY_KEY}"},
+                      json={"query": query, "max_results": limit, "include_raw_content": True, **extra},
+                      timeout=60)
+    r.raise_for_status()
+    return r.json()["results"]
+
+def site_pages(query):
+    """(address, title, text) from every ticked source that has something on this query."""
+    words = {w for w in re.findall(r"\w{4,}", query.lower()) if not w.isdigit()}
+    score = lambda t: sum(w in t.lower() for w in words)
+    found = []
+    for site in items("site", active_only=True)[:6]:
+        name, data = site["name"], site["data"]
+        try:
+            if data.get("text"):  # an uploaded PDF
+                chunks = [data["text"][i:i + 1500] for i in range(0, len(data["text"]), 1500)]
+                best = [c for c in sorted(chunks, key=score, reverse=True)[:3] if score(c)]
+                if best:
+                    found.append(("file:" + site["id"], name, "\n".join(best)))
+                continue
+            url = data["url"]
+            if urlparse(url).path.strip("/"):  # a particular page or feed
+                text = read_url(url)
+                if score(text):
+                    found.append((url, name, text[:6000]))
+            if TAVILY_KEY:
+                for x in web_search(query, 2, include_domains=[host_of(url).removeprefix("www.")]):
+                    text = x.get("raw_content") or x.get("content") or ""
+                    found.append((x["url"], name, text[:4000]))
+        except Exception as e:
+            print(f"source {name} failed:", str(e).replace(TOKEN, "***")[:200], flush=True)
+    return found
+
+def add_site(chat, text):
+    rest = text.partition(" ")[2].strip()
+    doc = attached["doc"]
+    match = re.search(r"https?://\S+|\b(?:[\w-]+\.)+[a-z]{2,}(?:/\S*)?", rest, re.I)
+    url = match.group(0).rstrip(".,)") if match else ""
+    name = (rest.replace(match.group(0), "") if match else rest).strip(" -:|=,")
+    if doc:
+        name = name or doc.get("file_name", "PDF")[:40]
+        tg("sendMessage", chat_id=chat, text=f"Reading {name}…")
+        sample = pdf_ask(pdf_bytes(doc), f"Write out, as plain text, only the facts useful for {EXAM_LIKE}. "
+                                         "If there are none, reply only NONE.")
+        if sample.upper().startswith("NONE"):
+            return tg("sendMessage", chat_id=chat, text="Not added: I found nothing useful for exams in it.")
+        data = {"text": sample[:200000]}
+    else:
+        if not url and name and TAVILY_KEY:  # only a name was given: find the site
+            results = web_search(name + " official website", 1)
+            url = "https://" + host_of(results[0]["url"]) if results else ""
+        if not url:
+            return tg("sendMessage", chat_id=chat,
+                      text="Use: /addsite Name website (or attach a PDF with the caption /addsite Name)")
+        url = url if url.startswith("http") else "https://" + url
+        name = name or host_of(url).removeprefix("www.")
+        tg("sendMessage", chat_id=chat, text=f"Checking {name} ({url})…")
+        sample = read_url(url)
+        if len(sample) < 200 and TAVILY_KEY:
+            sample = " ".join(x.get("content") or "" for x in
+                              web_search("general knowledge", 5, include_domains=[host_of(url)]))
+        if not sample:
+            return tg("sendMessage", chat_id=chat, text="Not added: I couldn't read anything from it.")
+        verdict = parse_json(summarize_raw(
+            f"Is this website a reasonably reliable source of facts useful for {EXAM_LIKE}? Encyclopedias, "
+            "government, education and serious news sites count. Shopping, entertainment, gossip, ads and "
+            'spam do not. Return only JSON: {"useful": true, "reason": "one short line"}\n\n'
+            f"ADDRESS: {url}\nSAMPLE TEXT:\n{sample[:5000]}"), "{", "}")
+        if verdict.get("useful") is not True:
+            return tg("sendMessage", chat_id=chat, text=f"Not added: {verdict.get('reason', 'not useful for exams')}")
+        data = {"url": url}
+    put_item("site", name[:60], data)
+    tg("sendMessage", chat_id=chat, text="Added ✅ Tap a source to tick or untick it:",
+       reply_markup=tick_buttons("site", "t"))
+
+def sites_command(chat, text):
+    if not items("site"):
+        return tg("sendMessage", chat_id=chat, text="No sources yet. Use: /addsite Wikipedia wikipedia.org")
+    tg("sendMessage", chat_id=chat, text="Ticked sources are searched too:", reply_markup=tick_buttons("site", "t"))
+
+def syllabus_command(chat, text):
+    name, doc = text.partition(" ")[2].strip(), attached["doc"]
+    if not doc:
+        if name or not items("syllabus"):
+            return tg("sendMessage", chat_id=chat,
+                      text="Attach the syllabus PDF with the caption: /syllabus Exam Name")
+        return tg("sendMessage", chat_id=chat, text="Ticked syllabuses are used by /exammcq:",
+                  reply_markup=tick_buttons("syllabus", "y"))
+    name = (name or doc.get("file_name", "Exam").rsplit(".", 1)[0])[:60]
+    tg("sendMessage", chat_id=chat, text=f"Reading the {name} syllabus…")
+    topics = parse_json(pdf_ask(pdf_bytes(doc),
+        "If this is an exam syllabus, list its subject topics, each specific enough to search and understandable "
+        "on its own, up to 200, covering every section. Skip instructions and marking rules. Return only a JSON "
+        "list of strings. If it is not a syllabus, return []."), "[", "]")
+    if not topics:
+        return tg("sendMessage", chat_id=chat, text="Not added: I couldn't find syllabus topics in this PDF.")
+    put_item("syllabus", name, {"topics": [str(t)[:200] for t in topics][:200]})
+    tg("sendMessage", chat_id=chat, text=f"Added {len(topics)} topics ✅ Then send /exammcq",
+       reply_markup=tick_buttons("syllabus", "y"))
+
+def exam_note(name, topic):
+    """Current facts on one syllabus topic, plus past-question samples for style. Kept for 6 hours."""
+    cached = exam_notes.get((name, topic))
+    if cached and time.time() - cached[0] < 6 * 3600:
+        return cached[1]
+    body = grounded(
+        f"Make exam notes for '{name}' on the syllabus topic '{topic}': the most asked facts, and recent "
+        "developments and official government news about it. Keep only what this exam could ask; drop ads, "
+        "opinion and trivia. If nothing in the sources is useful for this exam, reply only NOT USEFUL.",
+        [f"{topic} {name} important facts", f"{topic} latest government news {today().year}"])
+    if body.strip().upper().startswith("NOT USEFUL"):
+        return None
+    style = ""
+    try:
+        samples = web_search(f"{name} previous year questions {topic}", 3) if TAVILY_KEY else []
+        style = "\n".join((x.get("raw_content") or x.get("content") or "")[:1200] for x in samples)
+    except Exception as e:
+        print("past questions not found:", str(e)[:200], flush=True)
+    link = "https://www.google.com/search?q=" + requests.utils.quote(topic) + "&exam=1"
+    result = (link, f"{topic}\n{flatten(body)[:2800]}"), style
+    exam_notes[(name, topic)] = time.time(), result
+    return result
+
+def exam_quiz(chat, count, wanted=""):
+    """Questions from the ticked syllabus. These notes are never mixed into /mcq."""
+    chosen = items("syllabus", active_only=True)
+    if not chosen:
+        return tg("sendMessage", chat_id=chat, text="Add or tick a syllabus first: /syllabus")
+    tg("sendMessage", chat_id=chat, text="📚 Preparing exam questions. This can take a minute…")
+    syllabus = random.choice(chosen)
+    name, topics = syllabus["name"], syllabus["data"]["topics"]
+    if wanted:
+        topics = [t for t in topics if wanted.lower() in t.lower()] or [wanted]
+    deck = exam_decks.setdefault((chat, syllabus["id"], wanted.lower()), [])
+    normal = exam["value"]
+    exam["value"] = next((e for e in ("gsssb", "gpsc", "upsc") if e in name.lower()), normal)
+    try:
+        for _ in range(3):
+            rows, styles, used = [], "", []
+            for _ in range(min(3 if count > 1 else 1, len(topics))):
+                if not deck:
+                    deck.extend(random.sample(topics, len(topics)))
+                topic = deck.pop()
+                try:
+                    result = exam_note(name, topic)
+                except Exception as e:
+                    print("exam note failed:", str(e).replace(TOKEN, "***")[:300], flush=True)
+                    continue
+                if result:
+                    rows.append(result[0])
+                    styles += result[1][:2000]
+                    used.append(topic)
+            if not rows:
+                continue
+            scope = f"These are for the exam '{name}'. Ask only what that exam would really ask. "
+            if styles:
+                scope += ("Copy only the STYLE of these past-question samples, never their facts or wording:\n"
+                          f"{styles[:4000]}\nEND OF SAMPLES. ")
+            questions = make_questions(chat, count, rows, scope=scope)
+            if questions:
+                tg("sendMessage", chat_id=chat, text=f"🎯 {name}: " + "; ".join(used))
+                return send_questions(chat, [q[:5] + ("exam",) for q in questions], count > 1)
+        tg("sendMessage", chat_id=chat, text="Couldn't make a reliable question right now. Try again later.")
+    finally:
+        exam["value"] = normal
+
+def exam_command(chat, text):
+    words = text.split()[1:]
+    count = 1
+    if words and words[0].isdigit():
+        count = min(max(int(words.pop(0)), 1), 5)
+    exam_quiz(chat, count, " ".join(words))
+
+COMMANDS = {"/addsite": add_site, "/sites": sites_command, "/removesite": remove_item, "/syllabus": syllabus_command, "/removesyllabus": remove_item, "/exammcq": exam_command, "/repeat": set_repeat, "/revise": revise_command, "/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
 PDF_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT",
     "properties": {"title": {"type": "STRING"}, "page": {"type": "INTEGER"},
@@ -1394,7 +1676,13 @@ def commands():
                 m = u.get("message") or {}
                 chat, text = str(m.get("chat", {}).get("id")), m.get("text", "")
                 doc = m.get("document") or {}
-                if doc.get("mime_type") == "application/pdf" and chat in CHATS:
+                caption = m.get("caption", "")
+                is_command = caption.startswith(("/syllabus", "/addsite"))
+                source = doc or (m.get("reply_to_message") or {}).get("document") or {}
+                attached["doc"] = source if source.get("mime_type") == "application/pdf" else None
+                if is_command:
+                    text = caption
+                if doc.get("mime_type") == "application/pdf" and chat in CHATS and not is_command:
                     try:
                         pakshik(chat, doc)
                     except Exception as e:
@@ -1410,7 +1698,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
-                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/repeat - hours before a repeat\n/revise - redo past MCQs\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/repeat - hours before a repeat\n/revise - redo past MCQs\n/addsite - add your source\n/sites - tick sources\n/removesite - delete a source\n/syllabus - add or tick syllabus\n/removesyllabus - delete syllabus\n/exammcq - MCQ from syllabus\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat in CHATS:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
