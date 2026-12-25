@@ -881,6 +881,9 @@ def quiz_tap(cb, chat):
     if note == "exam":
         buttons[-1] = [{"text": "Next exam question ▶", "callback_data": "enext"},
                        {"text": "🧠 5 exam MCQs", "callback_data": "efive"}]
+    if note == "latest":
+        buttons[-1] = [{"text": "Next latest question ▶", "callback_data": "lnext"},
+                       {"text": "🧠 5 latest MCQs", "callback_data": "lfive"}]
     tg("editMessageText", chat_id=chat, message_id=cb["message"]["message_id"],
        text=f"{question}\n\n👥 Answered: {names}"[:4096], reply_markup={"inline_keyboard": buttons})
 
@@ -925,6 +928,7 @@ def answer(cb):
     if chat not in CHATS or cb["data"].startswith("s:"): return
     if cb["data"].startswith("d:"): return set_level(chat, "/level " + cb["data"][2:])
     if cb["data"][:2] in ("t:", "y:"): return toggle_item(chat, cb)
+    if cb["data"] in ("lnext", "lfive"): return latest_quiz(chat, 1 if cb["data"] == "lnext" else 5)
     if cb["data"] in ("enext", "efive"): return exam_quiz(chat, 1 if cb["data"] == "enext" else 5)
     if cb["data"].startswith("g:"): return set_repeat(chat, "/repeat " + cb["data"][2:])
     if cb["data"].startswith("x:"): return revise_command(chat, "/revise " + cb["data"][2:])
@@ -1340,6 +1344,80 @@ def read_url(url):
     page_cache[url] = time.time(), text[:30000]
     return text[:30000]
 
+X_TOKEN = os.getenv("X_BEARER_TOKEN")  # paid X API key; without it X handles can't be read
+social_cache, x_ids = {}, {}
+
+def social(text):
+    """('telegram' or 'x', handle) if the text is a channel link, profile link or @handle."""
+    m = re.search(r"(?:https?://)?(?:www\.)?(?:t|telegram)\.me/(?:s/)?([A-Za-z]\w{3,31})\b", text)
+    if m:
+        return "telegram", m.group(1)
+    m = re.search(r"(?:https?://)?(?:www\.)?\b(?:x|twitter)\.com/(\w{1,15})\b", text) \
+        or re.search(r"(?<![\w.])@(\w{1,15})\b", text)
+    return ("x", m.group(1)) if m else None
+
+def social_address(kind, handle):
+    return f"https://t.me/s/{handle}" if kind == "telegram" else f"https://x.com/{handle}"
+
+def telegram_posts(handle):
+    """Newest first, from the channel's public web preview."""
+    soup = BeautifulSoup(get(social_address("telegram", handle)).text, "html.parser")
+    posts = []
+    for box in soup.select(".tgme_widget_message_wrap"):
+        body, when = box.select_one(".tgme_widget_message_text"), box.select_one("time[datetime]")
+        if body:
+            posts.append(f"[{when['datetime'][:10] if when else ''}] {body.get_text(' ', strip=True)}")
+    return posts[::-1]
+
+def x_posts(handle):
+    def call(path, **params):
+        r = requests.get("https://api.x.com/2/" + path, params=params,
+                         headers={"Authorization": f"Bearer {X_TOKEN}"}, timeout=30)
+        r.raise_for_status()
+        return r.json()
+    if handle not in x_ids:
+        x_ids[handle] = call(f"users/by/username/{handle}")["data"]["id"]
+    data = call(f"users/{x_ids[handle]}/tweets", max_results=10, exclude="retweets,replies",
+                **{"tweet.fields": "created_at"}).get("data", [])
+    return [f"[{t.get('created_at', '')[:10]}] {t['text']}" for t in data]
+
+def social_posts(kind, handle):
+    keep = 1800 if kind == "telegram" else 6 * 3600  # X charges for every post read
+    cached = social_cache.get((kind, handle))
+    if cached and time.time() - cached[0] < keep:
+        return cached[1]
+    posts = telegram_posts(handle) if kind == "telegram" else x_posts(handle)
+    text = "\n".join(posts)[:12000]
+    social_cache[(kind, handle)] = time.time(), text
+    return text
+
+def latest_quiz(chat, count):
+    """Questions from the newest posts of ticked Telegram and X sources."""
+    feeds = [x for x in items("site", active_only=True) if x["data"].get("social")]
+    if not feeds:
+        return tg("sendMessage", chat_id=chat, text="Add or tick a Telegram channel first: /addsite Name t.me/channel")
+    tg("sendMessage", chat_id=chat, text="📰 Reading the latest posts…")
+    rows = []
+    for feed in random.sample(feeds, min(3, len(feeds))):
+        try:
+            posts = social_posts(*feed["data"]["social"])
+            body = summarize_raw(
+                "From these posts keep only facts an Indian or Gujarat government exam (GPSC, GSSSB, UPSC) could "
+                "ask, newest first, with dates. Use only what the posts say. Drop greetings, praise and other "
+                "states' schemes. If nothing is useful, reply only NONE.\n\nPOSTS:\n" + posts[:6000]) if posts else "NONE"
+            if not body.strip().upper().startswith("NONE"):
+                rows.append((social_address(*feed["data"]["social"]), f"{feed['name']}\n{body[:2800]}"))
+        except Exception as e:
+            print("latest posts failed:", str(e).replace(TOKEN, "***")[:200], flush=True)
+    questions = make_questions(chat, count, rows, scope="Ask about recent news in these notes. ") if rows else []
+    if not questions:
+        return tg("sendMessage", chat_id=chat, text="Nothing new and exam-useful in those posts right now.")
+    send_questions(chat, [q[:5] + ("latest",) for q in questions], count > 1)
+
+def latest_command(chat, text):
+    value = text.partition(" ")[2].strip()
+    latest_quiz(chat, min(max(int(value), 1), 5) if value.isdigit() else 1)
+
 def web_search(query, limit=4, **extra):
     r = requests.post("https://api.tavily.com/search", headers={"Authorization": f"Bearer {TAVILY_KEY}"},
                       json={"query": query, "max_results": limit, "include_raw_content": True, **extra},
@@ -1361,6 +1439,11 @@ def site_pages(query):
                 if best:
                     found.append(("file:" + site["id"], name, "\n".join(best)))
                 continue
+            if data.get("social"):
+                text = social_posts(*data["social"])
+                if text:
+                    found.append((social_address(*data["social"]), name, text[:5000]))
+                continue
             url = data["url"]
             if urlparse(url).path.strip("/"):  # a particular page or feed
                 text = read_url(url)
@@ -1380,7 +1463,26 @@ def add_site(chat, text):
     match = re.search(r"https?://\S+|\b(?:[\w-]+\.)+[a-z]{2,}(?:/\S*)?", rest, re.I)
     url = match.group(0).rstrip(".,)") if match else ""
     name = (rest.replace(match.group(0), "") if match else rest).strip(" -:|=,")
-    if doc:
+    feed = None if doc else social(rest)
+    if re.search(r"(?:t|telegram)\.me/(?:\+|joinchat)", rest):
+        return tg("sendMessage", chat_id=chat, text="That is a private invite link. Only public channels work.")
+    if feed:
+        kind, handle = feed
+        if kind == "x" and not X_TOKEN:
+            return tg("sendMessage", chat_id=chat, text="X needs a paid API key. Add X_BEARER_TOKEN in Render, "
+                                                        "then try again. Telegram channels work without one.")
+        name = re.sub(r"\S*(?:t\.me|telegram\.me|x\.com|twitter\.com)/\S+|@\w+", "", rest).strip(" -:|=,") or handle
+        tg("sendMessage", chat_id=chat, text=f"Checking {name}…")
+        sample = social_posts(kind, handle)
+        if not sample:
+            return tg("sendMessage", chat_id=chat, text="Not added: no public posts could be read.")
+        verdict = parse_json(summarize_raw(
+            f"Do these posts often carry facts useful for {EXAM_LIKE}, from a reasonably reliable account? "
+            'Return only JSON: {"useful": true, "reason": "one short line"}\n\nPOSTS:\n' + sample[:5000]), "{", "}")
+        if verdict.get("useful") is not True:
+            return tg("sendMessage", chat_id=chat, text=f"Not added: {verdict.get('reason', 'not useful for exams')}")
+        data = {"social": [kind, handle]}
+    elif doc:
         name = name or doc.get("file_name", "PDF")[:40]
         tg("sendMessage", chat_id=chat, text=f"Reading {name}…")
         sample = pdf_ask(pdf_bytes(doc), f"Write out, as plain text, only the facts useful for {EXAM_LIKE}. "
@@ -1514,7 +1616,7 @@ def exam_command(chat, text):
         count = min(max(int(words.pop(0)), 1), 5)
     exam_quiz(chat, count, " ".join(words))
 
-COMMANDS = {"/addsite": add_site, "/sites": sites_command, "/removesite": remove_item, "/syllabus": syllabus_command, "/removesyllabus": remove_item, "/exammcq": exam_command, "/repeat": set_repeat, "/revise": revise_command, "/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+COMMANDS = {"/addsite": add_site, "/sites": sites_command, "/removesite": remove_item, "/syllabus": syllabus_command, "/removesyllabus": remove_item, "/exammcq": exam_command, "/latest": latest_command, "/repeat": set_repeat, "/revise": revise_command, "/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
 PDF_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT",
     "properties": {"title": {"type": "STRING"}, "page": {"type": "INTEGER"},
@@ -1698,7 +1800,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
-                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/repeat - hours before a repeat\n/revise - redo past MCQs\n/addsite - add your source\n/sites - tick sources\n/removesite - delete a source\n/syllabus - add or tick syllabus\n/removesyllabus - delete syllabus\n/exammcq - MCQ from syllabus\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/repeat - hours before a repeat\n/revise - redo past MCQs\n/addsite - add your source\n/sites - tick sources\n/removesite - delete a source\n/syllabus - add or tick syllabus\n/removesyllabus - delete syllabus\n/exammcq - MCQ from syllabus\n/latest - MCQ from channel posts\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat in CHATS:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
