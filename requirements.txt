@@ -4,3 +4,4 @@ beautifulsoup4
 psycopg[binary]
 googlenewsdecoder
 selectolax<1.0
+pypdf

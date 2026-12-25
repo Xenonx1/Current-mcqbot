@@ -3,10 +3,11 @@ import os, re, time, html, json, random, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urljoin, urlparse
 from datetime import date, datetime, timedelta, timezone
-import hashlib, calendar, base64
+import hashlib, calendar, base64, io, tempfile
 from difflib import SequenceMatcher
 import requests, feedparser, psycopg
 from bs4 import BeautifulSoup
+from pypdf import PdfReader, PdfWriter
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHATS = [c.strip() for c in os.environ["CHAT_ID"].split(",") if c.strip()]
@@ -884,6 +885,9 @@ def quiz_tap(cb, chat):
     if note == "latest":
         buttons[-1] = [{"text": "Next latest question ▶", "callback_data": "lnext"},
                        {"text": "🧠 5 latest MCQs", "callback_data": "lfive"}]
+    if note == "book":
+        buttons[-1] = [{"text": "Next book question ▶", "callback_data": "bnext"},
+                       {"text": "🧠 5 book MCQs", "callback_data": "bfive"}]
     tg("editMessageText", chat_id=chat, message_id=cb["message"]["message_id"],
        text=f"{question}\n\n👥 Answered: {names}"[:4096], reply_markup={"inline_keyboard": buttons})
 
@@ -918,6 +922,8 @@ def answer(cb):
     chat = str(cb["message"]["chat"]["id"])
     row = find_note(cb["data"][2:]) if cb["data"][:2] in ("q:", "s:", "f:") else None
     toast = ""
+    if chat in CHATS and cb["data"].startswith(("T:", "N:", "E:")):
+        return test_tap(cb, chat)
     if chat in CHATS and cb["data"].startswith(("a:", "v:", "w:")):
         return quiz_tap(cb, chat)
     if chat in CHATS and cb["data"].startswith("s:") and row:
@@ -927,7 +933,10 @@ def answer(cb):
     tg("answerCallbackQuery", callback_query_id=cb["id"], text=toast)
     if chat not in CHATS or cb["data"].startswith("s:"): return
     if cb["data"].startswith("d:"): return set_level(chat, "/level " + cb["data"][2:])
-    if cb["data"][:2] in ("t:", "y:"): return toggle_item(chat, cb)
+    if cb["data"][:2] in ("t:", "y:", "k:", "j:"): return toggle_item(chat, cb)
+    if cb["data"][:2] == "u:": return delete_book(chat, cb["data"][2:], "test")
+    if cb["data"][:2] == "z:": return delete_book(chat, cb["data"][2:])
+    if cb["data"] in ("bnext", "bfive"): return book_quiz(chat, 1 if cb["data"] == "bnext" else 5)
     if cb["data"] in ("lnext", "lfive"): return latest_quiz(chat, 1 if cb["data"] == "lnext" else 5)
     if cb["data"] in ("enext", "efive"): return exam_quiz(chat, 1 if cb["data"] == "enext" else 5)
     if cb["data"].startswith("g:"): return set_repeat(chat, "/repeat " + cb["data"][2:])
@@ -1283,11 +1292,11 @@ def toggle_item(chat, cb):
     elif ident in my_items:
         my_items[ident]["active"] = not my_items[ident]["active"]
     tg("editMessageReplyMarkup", chat_id=chat, message_id=cb["message"]["message_id"],
-       reply_markup=tick_buttons("site" if prefix == "t" else "syllabus", prefix))
+       reply_markup=tick_buttons({"t": "site", "y": "syllabus", "k": "book", "j": "test"}[prefix], prefix))
 
 def remove_item(chat, text):
     command, _, name = text.partition(" ")
-    kind = "syllabus" if "syllabus" in command else "site"
+    kind = "syllabus" if "syllabus" in command else "book" if "book" in command else "test" if "test" in command else "site"
     hit = [x for x in items(kind) if x["name"].lower() == name.strip().lower()]
     if not hit:
         return tg("sendMessage", chat_id=chat, text=f"Write the exact name, like: {command} My Name")
@@ -1626,7 +1635,358 @@ def exam_command(chat, text):
         count = min(max(int(words.pop(0)), 1), 5)
     exam_quiz(chat, count, " ".join(words))
 
-COMMANDS = {"/addsite": add_site, "/sites": sites_command, "/removesite": remove_item, "/syllabus": syllabus_command, "/removesyllabus": remove_item, "/exammcq": exam_command, "/latest": latest_command, "/read": read_command, "/repeat": set_repeat, "/revise": revise_command, "/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+# ---------- books: /addbook, /books, /removebook, /bookmcq ----------
+PAGES_PER_PART, BOOK_LIMIT_MB = 10, 100
+book_lock = threading.Lock()  # one book is read at a time
+
+def update_book(ident, data):
+    """Save progress without changing the tick. False if the book was removed meanwhile."""
+    if DB:
+        with psycopg.connect(DB) as c:
+            return c.execute("UPDATE my_items SET data=%s WHERE id=%s",
+                             (json.dumps(data, ensure_ascii=False), ident)).rowcount > 0
+    if ident not in my_items:
+        return False
+    my_items[ident]["data"] = data
+    return True
+
+def direct_link(url):
+    m = re.search(r"drive\.google\.com/(?:file/d/|open\?id=|uc\?.*?id=)([\w-]+)", url)
+    return f"https://drive.usercontent.google.com/download?id={m.group(1)}&export=download&confirm=t" if m else url
+
+def download_book(url, path):
+    with requests.get(direct_link(url), headers=UA, stream=True, timeout=120) as r:
+        r.raise_for_status()
+        size = 0
+        with open(path, "wb") as f:
+            for piece in r.iter_content(1 << 20):
+                size += len(piece)
+                if size > BOOK_LIMIT_MB << 20:
+                    raise RuntimeError(f"Book is over {BOOK_LIMIT_MB} MB. Split it into parts.")
+                f.write(piece)
+    with open(path, "rb") as f:
+        if not f.read(1024).lstrip().startswith(b"%PDF"):
+            raise RuntimeError("That link does not give a PDF. For Drive, share it as 'Anyone with the link'.")
+
+def page_part(reader, start, end):
+    writer = PdfWriter()
+    for n in range(start, end):
+        writer.add_page(reader.pages[n])
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+def objects(raw):
+    """Every complete JSON object in the reply, even if the list was cut off."""
+    found, pos, dec = [], 0, json.JSONDecoder()
+    while (pos := raw.find("{", pos)) != -1:
+        try:
+            obj, pos = dec.raw_decode(raw, pos)
+            found.append(obj)
+        except json.JSONDecodeError:
+            pos += 1
+    return found
+
+BOOK_PROMPT = (
+    "These are pages of an exam book; read scanned pages too. Return only a JSON list.\n"
+    "1) If the pages contain MCQs, copy every one exactly as printed, in its own language: "
+    '{"no": "12", "question": "...", "options": ["4 strings, without A/B/C/D labels"], "answer": 0, '
+    '"from_key": true, "explanation": "..."}. Leave out a "Not attempted" option. from_key is true only if '
+    "the book itself prints the answer; otherwise solve it and set false.\n"
+    "2) If there are no MCQs but there is study text, write up to 10 exam MCQs using only that text, "
+    'with "no": "", "from_key": false, "made": true.\n'
+    '3) If the pages have an answer key for MCQs, add one object per entry: {"key_no": "12", "key": 0}.\n'
+    "Options are counted from 0. Return [] for covers, contents and blank pages.")
+
+def read_part(data, prompt):
+    for attempt in range(4):
+        try:
+            return objects(pdf_ask(data, prompt))
+        except Exception as e:
+            print(f"book part attempt {attempt + 1}:", str(e)[:200], flush=True)
+            if attempt == 3:
+                raise
+            time.sleep(30 * (attempt + 1))  # the free AI plan limits requests per minute
+
+def add_found(mcqs, found):
+    """Add the new MCQs, then fill in answers from any answer-key pages."""
+    have = {(m["q"], tuple(m["options"])) for m in mcqs}
+    for d in found:
+        try:
+            options = [str(o) for o in d["options"]]
+            question, answer = str(d["question"]).strip(), int(d["answer"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if len(options) == 4 and 0 <= answer < 4 and question and (question, tuple(options)) not in have:
+            have.add((question, tuple(options)))
+            source = "made" if d.get("made") else "key" if d.get("from_key") is True else "ai"
+            mcqs.append({"no": str(d.get("no", "")), "q": question, "options": options, "answer": answer,
+                         "why": str(d.get("explanation", ""))[:600], "source": source})
+    for d in found:
+        if "key_no" in d and str(d.get("key")) in ("0", "1", "2", "3"):
+            for m in mcqs:  # the earliest unkeyed question with this number (numbers restart by chapter)
+                if m["no"] == str(d["key_no"]) and m["source"] == "ai":
+                    m.update(answer=int(d["key"]), source="key", why="")
+                    break
+
+def process_book(chat, name, uid, fetch, kind):
+    path = None
+    try:
+        ident = key(kind + name.lower())
+        old = next((b for b in items(kind) if b["id"] == ident), None)
+        data = old["data"] if old else {"mcqs": [], "uid": uid, "done": 0, "pages": 0}
+        if old and data["uid"] == uid and data["pages"] and data["done"] >= data["pages"]:
+            return tg("sendMessage", chat_id=chat, text=f"{name} is already added. See /{kind}s")
+        if data["uid"] != uid:  # another part of the same book
+            data.update(uid=uid, done=0)
+        handle, path = tempfile.mkstemp(suffix=".pdf")
+        os.close(handle)
+        fetch(path)
+        reader = PdfReader(path)
+        data["pages"] = len(reader.pages)
+        if not old:
+            put_item(kind, name, data)
+        tg("sendMessage", chat_id=chat, text=f"📚 Reading {name}: {data['pages']} pages, "
+           f"{PAGES_PER_PART} at a time, from page {data['done'] + 1}. You can keep using the bot.")
+        size = PAGES_PER_PART
+        while data["done"] < data["pages"]:
+            start = data["done"]
+            end = min(start + size, data["pages"])
+            part = page_part(reader, start, end)
+            if len(part) > 14 << 20:  # too big for one AI request
+                if end - start == 1:
+                    print(f"page {start + 1} too big, skipped", flush=True)
+                    data["done"] = end
+                size = max(1, (end - start) // 2)
+                continue
+            add_found(data["mcqs"], read_part(part, BOOK_PROMPT if kind == "book" else TEST_PROMPT))
+            data["done"], size = end, PAGES_PER_PART
+            if not update_book(ident, data):
+                return  # removed by the user
+            if end % 50 == 0 and end < data["pages"]:
+                tg("sendMessage", chat_id=chat, text=f"{name}: {end}/{data['pages']} pages, {len(data['mcqs'])} MCQs")
+            time.sleep(5)
+        count = Counter(m["source"] for m in data["mcqs"])
+        tg("sendMessage", chat_id=chat, text=f"✅ {name}: {len(data['mcqs'])} MCQs\n"
+           f"{count['key']} with the book's answer key\n{count['ai']} solved by AI (verify)\n"
+           f"{count['made']} " + ("made from the book's text\n\nSend /bookmcq" if kind == "book"
+                                  else "had options added by AI\n\nSend /tests, then /starttest"))
+    except Exception as e:
+        print("book failed:", str(e).replace(TOKEN, "***"), flush=True)
+        tg("sendMessage", chat_id=chat, text=f"Stopped reading {name}: {str(e).replace(TOKEN, '***')[:300]}\n"
+           "Pages already read are saved. Send the same /add{kind} again to continue.")
+    finally:
+        if path:
+            os.remove(path)
+        book_lock.release()
+
+def add_book(chat, text):
+    command, _, rest = text.partition(" ")
+    kind = "test" if command.startswith("/addtest") else "book"
+    rest, doc = rest.strip(), attached["doc"]
+    link = re.search(r"https?://\S+", rest)
+    name = (rest.replace(link.group(0), "") if link else rest).strip(" -:|")
+    if not (doc or link):
+        return tg("sendMessage", chat_id=chat, text=f"Attach the PDF with the caption /add{kind} Name\n"
+                  f"Over 20 MB: /add{kind} Name link (Google Drive link shared with anyone)")
+    name = (name or (doc or {}).get("file_name", "Book").rsplit(".", 1)[0])[:40]
+    if doc and not link and doc.get("file_size", 0) > 20 << 20:
+        return tg("sendMessage", chat_id=chat, text="Telegram lets a bot download only 20 MB. Put the PDF on "
+                  f"Google Drive and send /add{kind} {name} link, or send it in parts with the same name.")
+
+    def fetch(path):
+        if link:
+            return download_book(link.group(0), path)
+        with open(path, "wb") as f:
+            f.write(pdf_bytes(doc))
+
+    if not book_lock.acquire(blocking=False):
+        return tg("sendMessage", chat_id=chat, text="Another book is being read. Send this one after it finishes.")
+    uid = link.group(0) if link else doc["file_unique_id"]
+    threading.Thread(target=process_book, args=(chat, name, uid, fetch, kind), daemon=True).start()
+
+def books_command(chat, text):
+    kind = "test" if text.startswith("/test") else "book"
+    found = items(kind)
+    if not found:
+        return tg("sendMessage", chat_id=chat, text=f"None yet. Attach a PDF with the caption /add{kind} Name")
+    tg("sendMessage", chat_id=chat, reply_markup=tick_buttons(kind, "j" if kind == "test" else "k"),
+       text=("Tick the tests to take, then /starttest:" if kind == "test" else "Tick the books to ask from:")
+       + "\n\n" + "\n".join(f"{b['name']}: {len(b['data']['mcqs'])} questions, "
+                             f"{b['data']['done']}/{b['data']['pages']} pages" for b in found))
+
+def remove_book(chat, text):
+    if text.partition(" ")[2].strip():
+        return remove_item(chat, text)
+    kind = "test" if text.startswith("/removetest") else "book"
+    prefix = "u" if kind == "test" else "z"
+    buttons = [[{"text": "🗑 " + b["name"], "callback_data": f"{prefix}:{b['id']}"}] for b in items(kind)]
+    tg("sendMessage", chat_id=chat, text="Tap one to delete it:" if buttons else "Nothing to remove.",
+       reply_markup={"inline_keyboard": buttons})
+
+def delete_book(chat, ident, kind="book"):
+    hit = [b for b in items(kind) if b["id"] == ident]
+    if hit:
+        remove_item(chat, f"/remove{kind} " + hit[0]["name"])
+
+def book_quiz(chat, count):
+    books = items("book", active_only=True)
+    if not books:
+        return tg("sendMessage", chat_id=chat, text="Tick a book first: /books")
+    recent = {q for q, _ in recent_questions(chat)}
+    pool = {m["q"]: (b["name"], m) for b in books for m in b["data"]["mcqs"] if m["q"] not in recent}
+    if not pool:
+        return tg("sendMessage", chat_id=chat, text="No unasked questions in the ticked books. "
+                                                    "Tick another, or use /revise or /repeat.")
+    notes = {"key": "Answer from the book's key.", "ai": "⚠️ No answer key found: AI's answer, please verify.",
+             "made": "⚠️ AI made this question from the book's text."}
+    questions = []
+    for name, m in random.sample(list(pool.values()), min(count, len(pool))):
+        why = f"{m['why']}\n📖 {name}. {notes[m['source']]}".strip()
+        questions.append((m["q"], list(m["options"]), m["options"][m["answer"]], why, "", "book"))
+    send_questions(chat, questions, count > 1)
+
+def bookmcq_command(chat, text):
+    value = text.partition(" ")[2].strip()
+    book_quiz(chat, min(max(int(value), 1), 10) if value.isdigit() else 1)
+
+# ---------- test series: /addtest, /tests, /removetest, /starttest, /resumetest ----------
+TEST_PROMPT = (
+    "These are pages of an exam test paper; read scanned pages too. Return only a JSON list.\n"
+    "Copy every question in order, exactly as printed, in its own language: "
+    '{"no": "12", "question": "...", "options": ["4 strings, without A/B/C/D labels"], "answer": 0, '
+    '"from_key": true, "explanation": "..."}. Leave out a "Not attempted" option. from_key is true only if '
+    "the paper itself prints the answer; otherwise solve it and set false. If a question has no options, keep "
+    'its wording, add 4 options with one correct, and add "made": true. Do not invent new questions.\n'
+    'If the pages have an answer key, add one object per entry: {"key_no": "12", "key": 0}.\n'
+    "Options are counted from 0. Return [] for covers and blank pages.")
+
+def save_session(chat, state):
+    put_item("session", chat, state)
+
+def load_session(chat):
+    return next((x["data"] for x in items("session") if x["name"] == chat), None)
+
+def current_question(state):
+    """(test id, test data, question) at the current position; None if that test was removed."""
+    test_id, index = state["queue"][state["pos"]]
+    test = next((t for t in items("test") if t["id"] == test_id), None)
+    if not test or index >= len(test["data"]["mcqs"]):
+        return None
+    return test, test["data"]["mcqs"][index]
+
+def solve(m):
+    """Explain the answer. Without a printed key, solve it again and search if the two answers differ."""
+    ask_text = (
+        "Answer this exam MCQ carefully. Return only JSON: {\"answer\": 0, \"why\": \"2 to 4 short sentences\"}. "
+        "answer is the option number counted from 0.\n" + json.dumps(
+            {"question": m["q"], "options": m["options"]}, ensure_ascii=False))
+    try:
+        got = parse_json(summarize_raw(ask_text), "{", "}")
+        second = int(got["answer"])
+        if m["source"] == "key":
+            note = "✅ From the paper's answer key." if second == m["answer"] else \
+                f"⚠️ Paper's key used, but AI thinks it is {'ABCD'[second]}. Please check."
+        elif second == m["answer"]:
+            note = "🤖 AI answer, same result twice. No answer key in the paper."
+        else:
+            try:
+                found = parse_json(grounded(ask_text, [m["q"][:300]]), "{", "}")
+                m["answer"], got = int(found["answer"]), found
+                note = "🔎 AI answer, checked on trusted sites."
+            except Exception as e:
+                print("could not confirm answer:", str(e)[:200], flush=True)
+                note = f"⚠️ AI is unsure ({'ABCD'[m['answer']]} or {'ABCD'[second]}). Please verify."
+                got = {"why": ""}
+        if m["source"] == "made":
+            note += " AI added the options."
+        m["solved"] = f"{str(got.get('why', ''))[:600]}\n{note}".strip()
+    except Exception as e:
+        print("solve failed:", str(e).replace(TOKEN, "***")[:200], flush=True)
+        return (m["why"] + "\n⚠️ Answer not double-checked.").strip()  # tried again next time
+    return m["solved"]
+
+def test_buttons(token):
+    return {"inline_keyboard": [
+        [{"text": l, "callback_data": f"T:{token}:{i}"} for i, l in enumerate("ABCD")],
+        [{"text": "🤷 Show answer", "callback_data": f"T:{token}:9"}],
+        [{"text": "Next ▶", "callback_data": f"N:{token}"}, {"text": "⏹ End test", "callback_data": f"E:{token}"}]]}
+
+def show_question(chat, state):
+    while state["pos"] < len(state["queue"]) and not current_question(state):
+        state["pos"] += 1
+    if state["pos"] >= len(state["queue"]):
+        return finish_test(chat, state)
+    test, m = current_question(state)
+    if "solved" not in m:
+        solve(m)
+        update_book(test["id"], test["data"])
+    state.update(answers={}, revealed=False, token=f"{state['run']}-{state['pos']}")
+    save_session(chat, state)
+    body = (f"📝 {test['name']}  •  Q{state['pos'] + 1}/{len(state['queue'])}\n\n{m['q']}\n\n"
+            + "\n\n".join(f"{l}) {o}" for l, o in zip("ABCD", m["options"])))
+    tg("sendMessage", chat_id=chat, text=body[:4096], reply_markup=test_buttons(state["token"]))
+    log_question(chat, m["q"], m["options"][m["answer"]], m["options"], m.get("solved", m["why"]))
+
+def finish_test(chat, state):
+    total = state["pos"] + bool(state.get("answers"))
+    total = min(total, len(state["queue"]))
+    lines = [f"{name}: ✅ {right}  ❌ {wrong}  ⬜ {max(total - right - wrong, 0)}"
+             for name, right, wrong in state["scores"].values()]
+    state.update(pos=len(state["queue"]), token="")
+    save_session(chat, state)
+    tg("sendMessage", chat_id=chat, text=f"🏁 Test over. Questions asked: {total}\n\n"
+       + ("\n".join(lines) or "No answers given."))
+
+def test_tap(cb, chat):
+    def toast(text="", alert=False):
+        tg("answerCallbackQuery", callback_query_id=cb["id"], text=text[:200], show_alert=alert)
+    kind, token, *rest = cb["data"].split(":")
+    state = load_session(chat)
+    if not state or state.get("token") != token:
+        return toast("That question is closed. /resumetest shows the current one.")
+    found = current_question(state)
+    if kind == "E":
+        toast()
+        return finish_test(chat, state)
+    if kind == "N" or not found:
+        toast()
+        state["pos"] += 1
+        return show_question(chat, state)
+    test, m = found
+    user, choice = str(cb["from"]["id"]), int(rest[0])
+    if user in state["answers"]:
+        return toast("You already answered this one.")
+    state["answers"][user] = choice
+    score = state["scores"].setdefault(user, [cb["from"].get("first_name", "")[:15], 0, 0])
+    right = choice == m["answer"]
+    if choice != 9:  # 9 = show answer, counted as not attempted
+        score[1 if right else 2] += 1
+    toast("✅ Correct!" if right else "Answer is below." if choice == 9 else "❌ Wrong. Answer is below.")
+    if not right and not state["revealed"]:
+        state["revealed"] = True
+        tg("sendMessage", chat_id=chat, parse_mode="HTML",
+           reply_parameters={"message_id": cb["message"]["message_id"]},
+           text=f"<b>Correct answer: {'ABCD'[m['answer']]}) {html.escape(m['options'][m['answer']])}</b>\n\n"
+                f"{html.escape(m.get('solved', m['why']))}")
+    save_session(chat, state)
+
+def start_test(chat, text):
+    chosen = items("test", active_only=True)
+    queue = [[t["id"], i] for t in chosen for i in range(len(t["data"]["mcqs"]))]
+    if not queue:
+        return tg("sendMessage", chat_id=chat, text="Tick a test first: /tests")
+    tg("sendMessage", chat_id=chat, text="Starting: " + ", ".join(t["name"] for t in chosen)
+       + f"\n{len(queue)} questions. Stop any time and continue with /resumetest.")
+    show_question(chat, {"queue": queue, "pos": 0, "scores": {}, "run": str(int(time.time()))})
+
+def resume_test(chat, text):
+    state = load_session(chat)
+    if not state or state["pos"] >= len(state["queue"]):
+        return tg("sendMessage", chat_id=chat, text="No unfinished test. Send /starttest")
+    show_question(chat, state)
+
+COMMANDS = {"/addsite": add_site, "/sites": sites_command, "/removesite": remove_item, "/syllabus": syllabus_command, "/removesyllabus": remove_item, "/exammcq": exam_command, "/latest": latest_command, "/addbook": add_book, "/books": books_command, "/removebook": remove_book, "/bookmcq": bookmcq_command, "/addtest": add_book, "/tests": books_command, "/removetest": remove_book, "/starttest": start_test, "/resumetest": resume_test, "/read": read_command, "/repeat": set_repeat, "/revise": revise_command, "/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
 PDF_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT",
     "properties": {"title": {"type": "STRING"}, "page": {"type": "INTEGER"},
@@ -1789,7 +2149,7 @@ def commands():
                 chat, text = str(m.get("chat", {}).get("id")), m.get("text", "")
                 doc = m.get("document") or {}
                 caption = m.get("caption", "")
-                is_command = caption.startswith(("/read", "/syllabus", "/addsite"))  # other PDFs are ignored
+                is_command = caption.startswith(("/read", "/syllabus", "/addsite", "/addbook", "/addtest"))  # other PDFs are ignored
                 source = doc or (m.get("reply_to_message") or {}).get("document") or {}
                 attached["doc"] = source if source.get("mime_type") == "application/pdf" else None
                 if is_command:
@@ -1804,7 +2164,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
-                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/repeat - hours before a repeat\n/revise - redo past MCQs\n/addsite - add your source\n/sites - tick sources\n/removesite - delete a source\n/syllabus - add or tick syllabus\n/removesyllabus - delete syllabus\n/exammcq - MCQ from syllabus\n/latest - MCQ from channel posts\n/read - notes from a PDF\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/repeat - hours before a repeat\n/revise - redo past MCQs\n/addsite - add your source\n/sites - tick sources\n/removesite - delete a source\n/syllabus - add or tick syllabus\n/removesyllabus - delete syllabus\n/exammcq - MCQ from syllabus\n/latest - MCQ from channel posts\n/read - notes from a PDF\n/addbook - add a book\n/books - tick books\n/removebook - delete a book\n/bookmcq - MCQ from ticked books\n/addtest - add a test paper\n/tests - tick tests\n/removetest - delete a test\n/starttest - take ticked tests\n/resumetest - continue test\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat in CHATS:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
