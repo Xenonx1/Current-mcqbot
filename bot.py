@@ -1414,6 +1414,16 @@ def latest_quiz(chat, count):
         return tg("sendMessage", chat_id=chat, text="Nothing new and exam-useful in those posts right now.")
     send_questions(chat, [q[:5] + ("latest",) for q in questions], count > 1)
 
+def read_command(chat, text):
+    """A PDF is read only when asked: caption /read, or reply /read to it."""
+    if not attached["doc"]:
+        return tg("sendMessage", chat_id=chat, text="Attach a PDF with the caption /read, or reply /read to a PDF.")
+    try:
+        pakshik(chat, attached["doc"])
+    except Exception as e:
+        print("pdf failed:", str(e).replace(TOKEN, "***"), flush=True)
+        tg("sendMessage", chat_id=chat, text="Couldn't process that PDF. Check the Render log.")
+
 def latest_command(chat, text):
     value = text.partition(" ")[2].strip()
     latest_quiz(chat, min(max(int(value), 1), 5) if value.isdigit() else 1)
@@ -1616,7 +1626,7 @@ def exam_command(chat, text):
         count = min(max(int(words.pop(0)), 1), 5)
     exam_quiz(chat, count, " ".join(words))
 
-COMMANDS = {"/addsite": add_site, "/sites": sites_command, "/removesite": remove_item, "/syllabus": syllabus_command, "/removesyllabus": remove_item, "/exammcq": exam_command, "/latest": latest_command, "/repeat": set_repeat, "/revise": revise_command, "/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+COMMANDS = {"/addsite": add_site, "/sites": sites_command, "/removesite": remove_item, "/syllabus": syllabus_command, "/removesyllabus": remove_item, "/exammcq": exam_command, "/latest": latest_command, "/read": read_command, "/repeat": set_repeat, "/revise": revise_command, "/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
 PDF_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT",
     "properties": {"title": {"type": "STRING"}, "page": {"type": "INTEGER"},
@@ -1779,18 +1789,12 @@ def commands():
                 chat, text = str(m.get("chat", {}).get("id")), m.get("text", "")
                 doc = m.get("document") or {}
                 caption = m.get("caption", "")
-                is_command = caption.startswith(("/syllabus", "/addsite"))
+                is_command = caption.startswith(("/read", "/syllabus", "/addsite"))  # other PDFs are ignored
                 source = doc or (m.get("reply_to_message") or {}).get("document") or {}
                 attached["doc"] = source if source.get("mime_type") == "application/pdf" else None
                 if is_command:
                     text = caption
-                if doc.get("mime_type") == "application/pdf" and chat in CHATS and not is_command:
-                    try:
-                        pakshik(chat, doc)
-                    except Exception as e:
-                        print("pdf failed:", str(e).replace(TOKEN, "***"), flush=True)
-                        tg("sendMessage", chat_id=chat, text="Couldn't process that PDF. Check the Render log.")
-                elif text.startswith("/id"):
+                if text.startswith("/id"):
                     tg("sendMessage", chat_id=chat, text=chat)
                 elif text.startswith(("/quiz5", "/mcq")) and chat in CHATS:
                     quiz_command(chat, text)
@@ -1800,7 +1804,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
-                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/repeat - hours before a repeat\n/revise - redo past MCQs\n/addsite - add your source\n/sites - tick sources\n/removesite - delete a source\n/syllabus - add or tick syllabus\n/removesyllabus - delete syllabus\n/exammcq - MCQ from syllabus\n/latest - MCQ from channel posts\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/repeat - hours before a repeat\n/revise - redo past MCQs\n/addsite - add your source\n/sites - tick sources\n/removesite - delete a source\n/syllabus - add or tick syllabus\n/removesyllabus - delete syllabus\n/exammcq - MCQ from syllabus\n/latest - MCQ from channel posts\n/read - notes from a PDF\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat in CHATS:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
