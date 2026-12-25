@@ -343,18 +343,73 @@ def pick_note():
 topics, topic_cache, memory_log = {}, {}, []
 NO_REPEAT = 12 * 3600
 
+HOURS_CHOICES = (4, 6, 12, 24, 48, 72)
+gap = {"value": 72}  # hours before a question may come again
+
+def log_table():
+    db("CREATE TABLE IF NOT EXISTS mcq_log (chat TEXT, question TEXT, answer TEXT, at TIMESTAMPTZ DEFAULT now())")
+    db("ALTER TABLE mcq_log ADD COLUMN IF NOT EXISTS options TEXT")
+    db("ALTER TABLE mcq_log ADD COLUMN IF NOT EXISTS why TEXT")
+
 def recent_questions(chat):
-    """(question, answer) pairs asked in this chat during the last 12 hours."""
+    """(question, answer) pairs asked in this chat within the repeat gap."""
     if DB:
-        db("CREATE TABLE IF NOT EXISTS mcq_log (chat TEXT, question TEXT, answer TEXT, at TIMESTAMPTZ DEFAULT now())")
+        log_table()
         with psycopg.connect(DB) as c:
             return c.execute("SELECT question, answer FROM mcq_log WHERE chat=%s "
-                             "AND at > now() - interval '12 hours' ORDER BY at", (chat,)).fetchall()
-    return [(q, a) for c, q, a, at in memory_log if c == chat and time.time() - at < NO_REPEAT]
+                             "AND at > now() - make_interval(hours => %s) ORDER BY at",
+                             (chat, gap["value"])).fetchall()
+    return [(r[1], r[2]) for r in memory_log if r[0] == chat and time.time() - r[3] < gap["value"] * 3600]
 
-def log_question(chat, question, correct):
-    if DB: db("INSERT INTO mcq_log (chat, question, answer) VALUES (%s,%s,%s)", (chat, question, correct))
-    else: memory_log.append((chat, question, correct, time.time()))
+def log_question(chat, question, correct, options, why):
+    saved = json.dumps(options, ensure_ascii=False)
+    if DB:
+        log_table()
+        db("INSERT INTO mcq_log (chat, question, answer, options, why) VALUES (%s,%s,%s,%s,%s)",
+           (chat, question, correct, saved, why))
+    else:
+        memory_log.append((chat, question, correct, time.time(), saved, why))
+
+def logged(chat, hours):
+    """Full MCQs asked in the last hours, one of each, for revision."""
+    if DB:
+        log_table()
+        with psycopg.connect(DB) as c:
+            rows = c.execute("SELECT question, answer, options, why FROM mcq_log WHERE chat=%s AND options "
+                             "IS NOT NULL AND at > now() - make_interval(hours => %s)", (chat, hours)).fetchall()
+    else:
+        rows = [(r[1], r[2], r[4], r[5]) for r in memory_log if r[0] == chat and time.time() - r[3] < hours * 3600]
+    return list({r[0]: r for r in rows}.values())
+
+def hour_buttons(prefix):
+    return {"inline_keyboard": [[{"text": f"{h}h", "callback_data": f"{prefix}:{h}"} for h in row]
+                                for row in (HOURS_CHOICES[:3], HOURS_CHOICES[3:])]}
+
+def chosen_hours(text):
+    value = text.partition(" ")[2].strip().lower().rstrip("h")
+    return int(value) if value.isdigit() and int(value) in HOURS_CHOICES else None
+
+def set_repeat(chat, text):
+    hours = chosen_hours(text)
+    if not hours:
+        return tg("sendMessage", chat_id=chat, reply_markup=hour_buttons("g"),
+                  text=f"A question won't repeat for {gap['value']}h. Choose a new gap:")
+    gap["value"] = hours
+    if DB:
+        db("INSERT INTO state VALUES ('gap', %s) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value", (hours,))
+    tg("sendMessage", chat_id=chat, text=f"Done. No question repeats for {hours}h.")
+
+def revise_command(chat, text):
+    hours = chosen_hours(text)
+    if not hours:
+        return tg("sendMessage", chat_id=chat, reply_markup=hour_buttons("x"),
+                  text="Revise MCQs asked in the last:")
+    rows = logged(chat, hours)
+    if not rows:
+        return tg("sendMessage", chat_id=chat, text=f"No MCQs logged in the last {hours}h.")
+    picked = random.sample(rows, min(10, len(rows)))
+    tg("sendMessage", chat_id=chat, text=f"🔁 Revision: {len(picked)} of {len(rows)} MCQs from the last {hours}h")
+    send_questions(chat, [(q, json.loads(o), a, why, "", "") for q, a, o, why in picked], True, log=False)
 
 def is_repeat(question, correct, old):
     same = lambda a, b, limit: SequenceMatcher(None, a.lower(), b.lower()).ratio() > limit
@@ -428,8 +483,9 @@ def checked(questions, notes):
               "marked_answer": q["options"][int(q["answer"])], "explanation": q["explanation"]}
              for i, q in enumerate(questions)]
     raw = summarize_raw(
-        "Check these MCQs strictly against the NOTES. Pass a question only if the notes prove the marked answer "
-        "is correct, exactly one option is correct, and the explanation has no fact missing from the notes. "
+        "Check these MCQs against the NOTES. Fail a question only if its marked answer is wrong or not supported "
+        "by the notes, or a second option is also correct. Different wording is fine. In statement questions, "
+        "a statement changed on purpose to be false is fine. "
         "Return only a JSON list of the ids that pass.\n\nMCQS:\n" + json.dumps(items, ensure_ascii=False)
         + "\n\nNOTES:\n" + notes)
     passed = {int(i) for i in json.loads(raw[raw.find("["):raw.rfind("]") + 1])}
@@ -464,7 +520,9 @@ def make_questions(chat, count, row=None):
             + "\n\nNOTES:\n" + notes)
         drafts = [q for q in json.loads(raw[raw.find("["):raw.rfind("]") + 1])
                   if len(q["options"]) == 4 and 0 <= int(q["answer"]) < 4]
-        for q in checked(drafts, notes):
+        passed = checked(drafts, notes)
+        print(f"MCQ drafts: {len(drafts)}, passed check: {len(passed)}", flush=True)
+        for q in passed:
             fixed = PATTERNS.get(q.get("type"), (None,))[0]
             options = list(q["options"])
             if len(options) != 4:
@@ -481,7 +539,7 @@ def make_questions(chat, count, row=None):
             break
     return found
 
-def send_questions(chat, questions, numbered):
+def send_questions(chat, questions, numbered, log=True):
     for n, (question, options, correct, why, link, note) in enumerate(questions, 1):
         qid = str(time.time_ns())
         quizzes[qid] = (options.index(correct), options, why, link, note)
@@ -489,24 +547,32 @@ def send_questions(chat, questions, numbered):
         body = head + question + "\n\n" + "\n\n".join(f"{l}) {o}" for l, o in zip("ABCD", options))
         tg("sendMessage", chat_id=chat, text=body, reply_markup={"inline_keyboard": [[
             {"text": l, "callback_data": f"a:{qid}:{i}"} for i, l in enumerate("ABCD")]]})
-        log_question(chat, question, correct)
+        if log:
+            log_question(chat, question, correct, options, why)
         if numbered:
             time.sleep(3)
 
 NO_NEW = "No new questions left here for now. Try another topic, or /mcq for a random one."
 
-def ask(chat, row=None):
+def ask(chat, row=None, quiet=False):
     questions = make_questions(chat, 1, row)
     if not questions:
-        return tg("sendMessage", chat_id=chat, text=NO_NEW)
+        if not quiet:
+            tg("sendMessage", chat_id=chat, text=NO_NEW)
+        return False
     send_questions(chat, questions, False)
+    return True
 
-def ask_five(chat, row=None):
-    tg("sendMessage", chat_id=chat, text="🧠 Making 5 questions…")
+def ask_five(chat, row=None, quiet=False):
+    if not quiet:
+        tg("sendMessage", chat_id=chat, text="🧠 Making 5 questions…")
     questions = make_questions(chat, 5, row)
     if not questions:
-        return tg("sendMessage", chat_id=chat, text=NO_NEW)
+        if not quiet:
+            tg("sendMessage", chat_id=chat, text=NO_NEW)
+        return False
     send_questions(chat, questions, True)
+    return True
 
 def next_quiz(chat, make):
     """Stay on this chat's chosen topic; random notes if none is chosen."""
@@ -514,9 +580,15 @@ def next_quiz(chat, make):
         topic = topics.get(chat)
         if not topic:
             return make(chat)
-        rows = topic_rows(chat, topic, 3 if make is ask_five else 1)
-        if rows:
-            make(chat, rows)
+        if make is ask_five:
+            tg("sendMessage", chat_id=chat, text="🧠 Making 5 questions…")
+        for _ in range(3):  # if one scheme gives nothing usable, move to the next
+            rows = topic_rows(chat, topic, 3 if make is ask_five else 1)
+            if not rows:
+                return
+            if make(chat, rows, quiet=True):
+                return
+        tg("sendMessage", chat_id=chat, text=NO_NEW)
     except Exception as e:
         print("quiz failed:", str(e).replace(TOKEN, "***"), flush=True)
         tg("sendMessage", chat_id=chat, text="Couldn't make the quiz. Try again later.")
@@ -526,7 +598,20 @@ FILLER_WORDS = {"government", "govt", "gujarat", "gujrat", "india", "indian", "c
                 "ગુજરાત", "ભારત"}
 topic_lists, decks = {}, {}
 SCHEME_URL = "https://dbtgujarat.guj.nic.in/scheme/schemelist"
-scheme_db = []  # (name, department)
+BUILT_IN = {
+    'Education': "Chief Minister's Scholarship Scheme; RTE Student Assistance; Mukhyamantri Gyan Sadhana Merit Scholarship; PM Poshan Scheme; Shodh Research Scholarship; Shahid Veer Kinariwala Student Group Insurance",
+    'Health and Family Welfare': 'Janani Suraksha Yojana; Janani Shishu Suraksha Karyakram; Kasturba Poshan Sahay Yojana; Namo Shree Yojana; Nikshay Poshan Yojana; Pradhan Mantri Matru Vandana Yojana',
+    'Women and Child Development': 'Destitute Widow Pension Scheme; Scheme for Adolescent Girls; Supplementary Nutrition Programme under ICDS; Swadhar Greh; National Creche Scheme',
+    'Labour and Employment': 'Apprentice Protsahak Stipend Yojana; Mukhyamantri Kaushalya Protsahan Yojana; Shramyogi Accidental Death Assistance',
+    'Food and Civil Supply': 'National Food Security Act Gujarat; Pulses Distribution under PDS Gujarat; Double Fortified Salt Distribution Gujarat; Mukhyamantri Garib Kalyan Package',
+    'Industries and Mines': 'Shri Vajpayee Bankable Yojana; Dattopant Thengadi Artisan Interest Subsidy Scheme; Jyoti Gramodyog Vikas Yojana; Shravan Tirth Darshan Yojana; Kailash Mansarovar Yatra Assistance Gujarat',
+    'Forests and Environment': 'Vruksh Kheti Yojana; Green India Mission Gujarat; National Bamboo Mission Gujarat',
+    'Social Justice and Empowerment': 'Dr. Ambedkar Awas Yojana; Mukhyamantri Bal Seva Yojana; Palak Mata Pita Yojana; Sant Surdas Yojana; Saraswati Sadhana Yojana; Indira Gandhi National Old Age Pension Scheme; PM YASASVI Scholarship',
+    'Agriculture': 'Mukhyamantri Kisan Sahay Yojana; Kisan Parivahan Yojana; Rashtriya Krishi Vikas Yojana; Soil Health Card Scheme; Paramparagat Krishi Vikas Yojana; Pradhan Mantri Matsya Sampada Yojana; Krishi Rahat Package Gujarat',
+    'Tribal Development': 'Vanbandhu Kalyan Yojana; Halpati Housing Scheme; Vidhya Sadhana Bicycle Gift Scheme; Talent Pool School Voucher Scheme; Integrated Dairy Development Project Gujarat',
+    'Sports and Culture': 'Khel Mahakumbh; Shaktidoot Yojana; Khel Pratibha Puraskar Yojana; Guru Shishya Parampara Gujarat',
+}
+scheme_db = [(n.strip(), d) for d, names in BUILT_IN.items() for n in names.split(";")]  # (name, department)
 DEPARTMENT_WORDS = {
     "agriculture": "Agriculture", "farmer": "Agriculture", "farmers": "Agriculture", "kisan": "Agriculture",
     "khedut": "Agriculture", "women": "Women", "mahila": "Women", "child": "Women", "tribal": "Tribal",
@@ -561,20 +646,58 @@ def page_texts():
         r.raise_for_status()
         yield "\n".join(x.get("raw_content") or "" for x in r.json()["results"])
 
+def discover_schemes():
+    """When the portal is down: collect scheme names that trusted pages really print."""
+    found = []
+    for dept in BUILT_IN:
+        try:
+            r = requests.post("https://api.tavily.com/search", headers={"Authorization": f"Bearer {TAVILY_KEY}"},
+                              json={"query": f"Gujarat government {dept} schemes list yojana", "max_results": 6,
+                                    "include_domains": TRUSTED, "include_raw_content": True}, timeout=60)
+            r.raise_for_status()
+            text = "\n\n".join((x.get("raw_content") or x.get("content") or "")[:4000]
+                                for x in r.json()["results"] if trusted(x["url"]))
+            if not text:
+                continue
+            raw = summarize_raw("From the TEXT, list names of schemes run in Gujarat by the Gujarat or India "
+                                "government. Copy each name exactly as written. Skip other states. Return only "
+                                "a JSON list of strings.\n\nTEXT:\n" + text)
+            for name in json.loads(raw[raw.find("["):raw.rfind("]") + 1]):
+                name = " ".join(str(name).split())
+                if 5 < len(name) < 120 and name.lower() in " ".join(text.split()).lower():  # no invented names
+                    found.append((name, dept))
+        except Exception as e:
+            print(f"discovery failed for {dept}:", str(e).replace(TOKEN, "***"), flush=True)
+    return found
+
+def add_schemes(rows):
+    """Merge into the list; a scheme already there is not added twice."""
+    have = {name.lower() for name, _ in scheme_db}
+    new = []
+    for name, dept in rows:
+        if name.lower() not in have:
+            have.add(name.lower())
+            new.append((name, dept))
+    scheme_db.extend(new)
+    if DB:
+        with psycopg.connect(DB) as c:
+            c.cursor().executemany("INSERT INTO scheme_db (name, dept) VALUES (%s,%s) "
+                                   "ON CONFLICT (name) DO UPDATE SET at = now()", rows)
+    return len(new)
+
 def refresh_schemes():
-    """Replace the saved list with what the official portal shows now. Returns how many were read."""
-    for text in page_texts():
-        rows = parse_schemes(text)
-        if len(rows) < 200:  # a broken page must not wipe a good list
-            print(f"scheme list too short ({len(rows)})", flush=True)
-            continue
-        scheme_db[:] = rows
-        if DB:
-            with psycopg.connect(DB) as c:
-                c.execute("DELETE FROM scheme_db")
-                c.cursor().executemany("INSERT INTO scheme_db (name, dept) VALUES (%s,%s)", rows)
-        return len(rows)
-    return 0
+    """Read the official portal; if it fails, use other trusted sites. Returns (source, new names)."""
+    try:
+        for text in page_texts():
+            rows = parse_schemes(text)
+            if len(rows) >= 200:  # shorter means a broken page
+                return "the official portal", add_schemes(rows)
+    except Exception as e:
+        print("portal failed:", str(e).replace(TOKEN, "***"), flush=True)
+    rows = discover_schemes() if TAVILY_KEY else []
+    if rows:
+        return "other trusted sites", add_schemes(rows)
+    return None, 0
 
 def load_schemes():
     """At start: use the saved list, and read the portal again if it is missing or over 7 days old."""
@@ -583,7 +706,9 @@ def load_schemes():
         if DB:
             db("CREATE TABLE IF NOT EXISTS scheme_db (name TEXT PRIMARY KEY, dept TEXT, at TIMESTAMPTZ DEFAULT now())")
             with psycopg.connect(DB) as c:
-                scheme_db[:] = c.execute("SELECT name, dept FROM scheme_db").fetchall()
+                saved = c.execute("SELECT name, dept FROM scheme_db").fetchall()
+            have = {name.lower() for name, _ in scheme_db}
+            scheme_db.extend(row for row in saved if row[0].lower() not in have)
             old = db("SELECT coalesce(max(at) < now() - interval '7 days', true) FROM scheme_db")[0]
         if old:
             refresh_schemes()
@@ -592,13 +717,12 @@ def load_schemes():
 
 def schemes_command(chat, text):
     if text.startswith("/refresh"):
-        tg("sendMessage", chat_id=chat, text="Reading the official scheme list…")
-        if not refresh_schemes():
-            return tg("sendMessage", chat_id=chat, text="Couldn't read the portal. Keeping the old list.")
-    if not scheme_db:
-        return tg("sendMessage", chat_id=chat, text="No portal list loaded yet. Send /refresh")
+        tg("sendMessage", chat_id=chat, text="Looking for schemes. This can take a few minutes…")
+        source, new = refresh_schemes()
+        tg("sendMessage", chat_id=chat, text=f"Added {new} new schemes from {source}." if source else
+           "Couldn't reach any source now. The saved list still works.")
     counts = Counter(dept for _, dept in scheme_db)
-    tg("sendMessage", chat_id=chat, text=f"{len(scheme_db)} schemes from the Gujarat DBT portal:\n\n"
+    tg("sendMessage", chat_id=chat, text=f"{len(gujarat_pool())} schemes for Gujarat questions:\n\n"
        + "\n".join(f"{d}: {n}" for d, n in counts.most_common()))
 
 def gujarat_pool():
@@ -797,6 +921,8 @@ def answer(cb):
     tg("answerCallbackQuery", callback_query_id=cb["id"], text=toast)
     if chat not in CHATS or cb["data"].startswith("s:"): return
     if cb["data"].startswith("d:"): return set_level(chat, "/level " + cb["data"][2:])
+    if cb["data"].startswith("g:"): return set_repeat(chat, "/repeat " + cb["data"][2:])
+    if cb["data"].startswith("x:"): return revise_command(chat, "/revise " + cb["data"][2:])
     if cb["data"].startswith("l:"): return set_language(chat, "/lang " + cb["data"][2:])
     if cb["data"].startswith("q:"): return ask(chat, row)
     if cb["data"].startswith("f:"): return ask_five(chat, row)
@@ -1106,7 +1232,7 @@ def learn_command(chat, text):
          {"text": "🧠 5 MCQs", "callback_data": "f:" + key(link)}],
         [{"text": "🔖 Save", "callback_data": "s:" + key(link)}]]})
 
-COMMANDS = {"/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+COMMANDS = {"/repeat": set_repeat, "/revise": revise_command, "/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
 PDF_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT",
     "properties": {"title": {"type": "STRING"}, "page": {"type": "INTEGER"},
@@ -1284,7 +1410,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
-                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/repeat - hours before a repeat\n/revise - redo past MCQs\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat in CHATS:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
@@ -1318,6 +1444,8 @@ if __name__ == "__main__":
         if row: level["value"] = row[0]
         row = db("SELECT value FROM state WHERE name='exam'")
         if row: exam["value"] = list(EXAMS)[row[0]]
+        row = db("SELECT value FROM state WHERE name='gap'")
+        if row: gap["value"] = row[0]
     threading.Thread(target=load_schemes, daemon=True).start()
     server = HTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
