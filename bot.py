@@ -19,13 +19,13 @@ PIB_FEEDS = os.getenv("PIB_FEEDS", "https://pib.gov.in/RssMain.aspx?ModId=6&Lang
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/149 Safari/537.36"}
 lock, memory_seen = threading.Lock(), set()
 
-SCOPE = ("Any study subject or topic is allowed. Only where government schemes are involved, use schemes "
-         "of the Government of India or of Gujarat, never those of another state or union territory. ")
+SCOPE = ("Any study subject or topic is allowed. Where government schemes are involved, focus mainly "
+         "on Government of India and Gujarat government schemes. ")
 
 PROMPT = """You prepare GPSC/UPSC current affairs notes. Use only facts in the text.
 If it has no exam value (greetings, condolences, ceremonial or political remarks), reply exactly SKIP.
 Ignore website menus and links. If there is no actual news article in the text, reply SKIP.
-Schemes: only Government of India or Gujarat government schemes matter. If the news is about another state's scheme, reply SKIP.
+Schemes: focus more on Government of India and Gujarat government schemes.
 Write for a weak student: everyday words, short sentences, expand abbreviations.
 Otherwise return only JSON:
 {"title": "short headline", "ministry": "...", "summary": "3 short sentences in very easy English: what happened, who did it, why it matters; explain any hard term",
@@ -552,17 +552,13 @@ def topic_row(chat, topic):
     if (key_name, aspect) in topic_cache:
         return topic_cache[key_name, aspect]
     tg("sendMessage", chat_id=chat, text=f"📚 Preparing MCQ on {topic}…")
-    prompt = (STYLE + f"Give the exam facts on '{topic}', focusing on {aspect}. Only if it is another state's scheme, "
-              "reply only OUT OF SCOPE in English.")
+    prompt = STYLE + f"Give the exam facts on '{topic}', focusing on {aspect}. Focus mainly on Gujarat and India."
     try:
         body = grounded(prompt, [f"{topic} {aspect}"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
         body = summarize_raw(prompt)
         tg("sendMessage", chat_id=chat, text="⚠️ Not checked by live search. Verify the answers.")
-    if body.strip().upper().startswith("OUT OF SCOPE"):
-        tg("sendMessage", chat_id=chat, text="Only Gujarat and Government of India schemes are covered.")
-        return None
     link = "https://www.google.com/search?q=" + requests.utils.quote(f"{topic} {aspect}")
     note = f"📌 <b>{html.escape(topic)}</b>\n\n{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
     save_note(link, note)
@@ -864,10 +860,8 @@ def tavily_answer(prompt, queries):
         raise RuntimeError("TAVILY_API_KEY is not set")
     pages, titles = {}, {}
     trusted = [domain(url) for _, _, url, on in all_sites() if on]
-    # search the selected sites first; search everywhere only if they return nothing
+    # selected sites first, then the whole web
     for q, only in [(q, d) for d in ([trusted, []] if trusted else [[]]) for q in queries]:
-        if not only and trusted and pages:
-            break
         r = requests.post("https://api.tavily.com/search",
             headers={"Authorization": f"Bearer {TAVILY_KEY}"},
             json={"query": q, "max_results": 5, "include_raw_content": True,
@@ -1002,7 +996,7 @@ def scheme_command(chat, text):
     prompt = (STYLE + f"Explain the government scheme '{name}' for GPSC: government and department; "
               "launch date; background and aim; eligibility; benefits; funding; how to apply; "
               "latest changes; exam facts to remember.")
-    prompt += " If this is another state's scheme, reply only OUT OF SCOPE in English."
+    prompt += " Focus mainly on Gujarat and India."
     checked = True
     try:
         body = grounded(prompt, [f"{name} official eligibility benefits how to apply",
@@ -1010,8 +1004,6 @@ def scheme_command(chat, text):
     except Exception as e:
         print("search unavailable:", e, flush=True)
         checked, body = False, summarize_raw(prompt)
-    if body.strip().upper().startswith("OUT OF SCOPE"):
-        return tg("sendMessage", chat_id=chat, text="Only Gujarat and Government of India schemes are covered.")
     warning = "" if checked else "⚠️ Not checked by live search. Confirm on the official site.\n\n"
     link = "https://www.google.com/search?q=" + requests.utils.quote(name + " official site")
     note = f"📌 <b>{html.escape(name)}</b>\n\n{html.escape(warning)}{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
