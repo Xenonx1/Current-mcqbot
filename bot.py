@@ -1,13 +1,11 @@
-from collections import Counter
 import os, re, time, html, json, random, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 from datetime import date, datetime, timedelta, timezone
-import hashlib, calendar, base64, io, tempfile
+import hashlib, calendar, base64
 from difflib import SequenceMatcher
 import requests, feedparser, psycopg
 from bs4 import BeautifulSoup
-from pypdf import PdfReader, PdfWriter
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHATS = [c.strip() for c in os.environ["CHAT_ID"].split(",") if c.strip()]
@@ -21,8 +19,8 @@ PIB_FEEDS = os.getenv("PIB_FEEDS", "https://pib.gov.in/RssMain.aspx?ModId=6&Lang
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/149 Safari/537.36"}
 lock, memory_seen = threading.Lock(), set()
 
-SCOPE = ("Study only government schemes of the Government of India (all-India) or of Gujarat. "
-         "Never include a scheme run by any other state or union territory. ")
+SCOPE = ("Any study subject or topic is allowed. Only where government schemes are involved, use schemes "
+         "of the Government of India or of Gujarat, never those of another state or union territory. ")
 
 PROMPT = """You prepare GPSC/UPSC current affairs notes. Use only facts in the text.
 If it has no exam value (greetings, condolences, ceremonial or political remarks), reply exactly SKIP.
@@ -342,162 +340,87 @@ def pick_note():
     return random.choice(fresh)
 
 topics, topic_cache, memory_log = {}, {}, []
+topic_uses, upsc = {}, {"on": False}
+ASPECTS = ["basics and definitions", "history and timeline", "constitutional and legal points",
+           "key people, bodies and reports", "recent changes", "examples and comparisons"]
 NO_REPEAT = 12 * 3600
 
-HOURS_CHOICES = (4, 6, 12, 24, 48, 72)
-gap = {"value": 72}  # hours before a question may come again
-
-def log_table():
-    db("CREATE TABLE IF NOT EXISTS mcq_log (chat TEXT, question TEXT, answer TEXT, at TIMESTAMPTZ DEFAULT now())")
-    db("ALTER TABLE mcq_log ADD COLUMN IF NOT EXISTS options TEXT")
-    db("ALTER TABLE mcq_log ADD COLUMN IF NOT EXISTS why TEXT")
-
 def recent_questions(chat):
-    """(question, answer) pairs asked in this chat within the repeat gap."""
+    """(question, answer) pairs asked in this chat during the last 12 hours."""
     if DB:
-        log_table()
+        db("CREATE TABLE IF NOT EXISTS mcq_log (chat TEXT, question TEXT, answer TEXT, at TIMESTAMPTZ DEFAULT now())")
         with psycopg.connect(DB) as c:
             return c.execute("SELECT question, answer FROM mcq_log WHERE chat=%s "
-                             "AND at > now() - make_interval(hours => %s) ORDER BY at",
-                             (chat, gap["value"])).fetchall()
-    return [(r[1], r[2]) for r in memory_log if r[0] == chat and time.time() - r[3] < gap["value"] * 3600]
+                             "AND at > now() - interval '12 hours' ORDER BY at", (chat,)).fetchall()
+    return [(q, a) for c, q, a, at in memory_log if c == chat and time.time() - at < NO_REPEAT]
 
-def log_question(chat, question, correct, options, why):
-    saved = json.dumps(options, ensure_ascii=False)
-    if DB:
-        log_table()
-        db("INSERT INTO mcq_log (chat, question, answer, options, why) VALUES (%s,%s,%s,%s,%s)",
-           (chat, question, correct, saved, why))
-    else:
-        memory_log.append((chat, question, correct, time.time(), saved, why))
-
-def logged(chat, hours):
-    """Full MCQs asked in the last hours, one of each, for revision."""
-    if DB:
-        log_table()
-        with psycopg.connect(DB) as c:
-            rows = c.execute("SELECT question, answer, options, why FROM mcq_log WHERE chat=%s AND options "
-                             "IS NOT NULL AND at > now() - make_interval(hours => %s)", (chat, hours)).fetchall()
-    else:
-        rows = [(r[1], r[2], r[4], r[5]) for r in memory_log if r[0] == chat and time.time() - r[3] < hours * 3600]
-    return list({r[0]: r for r in rows}.values())
-
-def hour_buttons(prefix):
-    return {"inline_keyboard": [[{"text": f"{h}h", "callback_data": f"{prefix}:{h}"} for h in row]
-                                for row in (HOURS_CHOICES[:3], HOURS_CHOICES[3:])]}
-
-def chosen_hours(text):
-    value = text.partition(" ")[2].strip().lower().rstrip("h")
-    return int(value) if value.isdigit() and int(value) in HOURS_CHOICES else None
-
-def set_repeat(chat, text):
-    hours = chosen_hours(text)
-    if not hours:
-        return tg("sendMessage", chat_id=chat, reply_markup=hour_buttons("g"),
-                  text=f"A question won't repeat for {gap['value']}h. Choose a new gap:")
-    gap["value"] = hours
-    if DB:
-        db("INSERT INTO state VALUES ('gap', %s) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value", (hours,))
-    tg("sendMessage", chat_id=chat, text=f"Done. No question repeats for {hours}h.")
-
-def revise_command(chat, text):
-    hours = chosen_hours(text)
-    if not hours:
-        return tg("sendMessage", chat_id=chat, reply_markup=hour_buttons("x"),
-                  text="Revise MCQs asked in the last:")
-    rows = logged(chat, hours)
-    if not rows:
-        return tg("sendMessage", chat_id=chat, text=f"No MCQs logged in the last {hours}h.")
-    picked = random.sample(rows, min(10, len(rows)))
-    tg("sendMessage", chat_id=chat, text=f"🔁 Revision: {len(picked)} of {len(rows)} MCQs from the last {hours}h")
-    send_questions(chat, [(q, json.loads(o), a, why, "", "") for q, a, o, why in picked], True, log=False)
+def log_question(chat, question, correct):
+    if DB: db("INSERT INTO mcq_log (chat, question, answer) VALUES (%s,%s,%s)", (chat, question, correct))
+    else: memory_log.append((chat, question, correct, time.time()))
 
 def is_repeat(question, correct, old):
-    same = lambda a, b, limit: SequenceMatcher(None, a.lower(), b.lower()).ratio() > limit
-    return any(same(question, q, 0.8) and same(correct, a, 0.7) for q, a in old)
+    """Same wording, or the same answer to a similar question."""
+    ratio = lambda a, b: SequenceMatcher(None, a.lower(), b.lower(), autojunk=False).ratio()
+    for q, a in old:
+        score = ratio(question, q)
+        if "\n" in question:  # statement answers repeat naturally, so compare the statements only
+            if score > 0.8:
+                return True
+        elif score > 0.7 or (score > 0.4 and ratio(correct, a) > 0.85):
+            return True
+    return False
 
-AR_OPTIONS = ["Both A and R are true, and R explains A", "Both A and R are true, but R does not explain A",
-              "A is true, but R is false", "A is false, but R is true"]
-# pattern: (fixed options or None, how to write it)
-PATTERNS = {
-    "direct": (None, "one short question on a single fact (year, amount, age limit, department, beneficiary)"),
-    "statements": (["Only I", "Only II", "Both I and II", "Neither I nor II"],
-                   "two statements numbered I and II on separate lines, then ask which are correct"),
-    "how_many": (["Only one", "Only two", "All three", "None"],
-                 "three statements numbered 1 to 3 on separate lines, then ask how many are correct"),
-    "match": (None, "match the following: items P, Q, R, S on separate lines, then their partners 1 to 4 in mixed "
-                    "order on separate lines; each option is a code such as P-2, Q-4, R-1, S-3"),
-    "pairs": (["Only one", "Only two", "All three", "None"],
-              "three numbered pairs (scheme or feature - detail) on separate lines, then ask how many pairs are "
-              "correctly matched"),
-    "assertion": (AR_OPTIONS, "Assertion (A) and Reason (R) on separate lines, then ask for the correct choice"),
-    "not": (None, "ask which one of the four options is NOT correct or NOT part of the scheme"),
-    "scenario": (None, "describe a person in 1 or 2 lines, then ask which scheme or benefit applies to them"),
-    "order": (None, "four events or schemes numbered 1 to 4 on separate lines, to be put in order of year; only "
-                    "if the notes give all four years"),
-}
-# how often each pattern appears for each exam
-EXAMS = {
-    "gsssb": {"direct": 5, "match": 2, "not": 2, "scenario": 2, "statements": 1},
-    "gpsc": {"direct": 2, "statements": 3, "match": 2, "not": 2, "pairs": 1, "assertion": 1, "order": 1},
-    "upsc": {"how_many": 3, "statements": 2, "pairs": 2, "assertion": 2, "match": 1, "scenario": 1},
-}
-EXAMS["mixed"] = {p: sum(mix.get(p, 0) for mix in EXAMS.values()) for p in PATTERNS}
-exam, pattern_decks = {"value": "mixed"}, {}
+def statement_rule(total):
+    """The code, not the AI, picks which statements are true, so 'both' is not always right."""
+    names = ["only statement 1", "only statement 2", "both statements", "neither statement"]
+    wanted = ", ".join(f"question {i + 1}: {random.choice(names)}" for i in range(total))
+    return ("For any question with two factual statements: put each statement on its own new line, "
+            "ask which are correct, set \"statements\": true, and give exactly these options in this order: "
+            "only 1, only 2, both 1 and 2, neither 1 nor 2. If question number N is of this type, make its "
+            f"correct answer the one listed here ({wanted}). Make a statement false by changing one real "
+            "detail so that it looks believable, and give the true fact in the explanation. "
+            "Questions of other types have no new lines. ")
 
-def next_pattern(chat):
-    """Deal patterns like cards, so the same type rarely comes twice in a row."""
-    deck = pattern_decks.setdefault((chat, exam["value"]), [])
-    if not deck:
-        deck.extend(p for p, n in EXAMS[exam["value"]].items() for _ in range(n))
-        random.shuffle(deck)
-    return deck.pop()
+def upsc_rule(total):
+    kinds = ["three statements, correct answer: only one", "three statements, correct answer: only two",
+             "three statements, correct answer: all three", "three statements, correct answer: none",
+             "assertion and reason"]
+    plan = "; ".join(f"question {i + 1}: {random.choice(kinds)}" for i in range(total))
+    return ("Use UPSC Civil Services Prelims style: test concepts and links between them, not trivia. "
+            f"Follow this plan: {plan}. Put each statement, assertion and reason on its own new line. "
+            "Statement questions ask how many are correct, with options in this order: only one, only two, "
+            "all three, none. Assertion-reason questions use the four standard UPSC options. Make false "
+            "statements by changing one believable detail, and give the true fact in the explanation. "
+            'Set "statements": true. ')
 
-def pattern_rules(patterns):
-    """The code, not the AI, picks each pattern and which choice is right for fixed-choice ones."""
-    lines = []
-    for i, name in enumerate(patterns, 1):
-        options, how = PATTERNS[name]
-        line = f'Question {i}: type "{name}": {how}.'
-        if options:
-            line += f" Use exactly these options in this order: {json.dumps(options)}. Correct option: " \
-                    f'"{random.choice(options)}".'
-        lines.append(line)
-    return ("\n".join(lines) + "\nMake a false statement by changing one real detail so it looks believable. "
-            "Wrong options must be close and believable. If the notes lack the facts for a type, write a "
-            '"direct" question instead. ')
-
-def set_exam(chat, text):
+def toggle_upsc(chat, text):
     value = text.partition(" ")[2].strip().lower()
-    if value not in EXAMS:
-        return tg("sendMessage", chat_id=chat,
-                  text=f"Current style: {exam['value']}. Use /exam gpsc, /exam gsssb, /exam upsc or /exam mixed")
-    exam["value"] = value
+    upsc["on"] = value == "on" if value in ("on", "off") else not upsc["on"]
     if DB:
-        db("INSERT INTO state VALUES ('exam', %s) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
-           (list(EXAMS).index(value),))
-    tg("sendMessage", chat_id=chat, text=f"Question style set to {value}.")
+        db("INSERT INTO state VALUES ('upsc', %s) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+           (int(upsc["on"]),))
+    tg("sendMessage", chat_id=chat, text=f"UPSC mode is {'ON' if upsc['on'] else 'OFF'}.")
 
-def checked(questions, notes):
-    """A second AI pass keeps only questions whose marked answer the notes really support."""
-    items = [{"id": i, "question": q["question"], "options": q["options"],
-              "marked_answer": q["options"][int(q["answer"])], "explanation": q["explanation"]}
-             for i, q in enumerate(questions)]
-    raw = summarize_raw(
-        "Check these MCQs against the NOTES. Fail a question only if its marked answer is wrong or not supported "
-        "by the notes, or a second option is also correct. Different wording is fine. In statement questions, "
-        "a statement changed on purpose to be false is fine. "
-        "Return only a JSON list of the ids that pass.\n\nMCQS:\n" + json.dumps(items, ensure_ascii=False)
-        + "\n\nNOTES:\n" + notes)
-    passed = {int(i) for i in json.loads(raw[raw.find("["):raw.rfind("]") + 1])}
-    return [q for i, q in enumerate(questions) if i in passed]
+def reset_command(chat, text):
+    if chat != CHAT_ID:
+        return tg("sendMessage", chat_id=chat, text="Use /reset in the main chat only.")
+    tg("sendMessage", chat_id=chat, text="Delete all learnt notes? Bookmarks and settings stay.",
+       reply_markup={"inline_keyboard": [[{"text": "🗑 Yes, start fresh", "callback_data": "z:yes"}]]})
 
-def make_questions(chat, count, row=None, scope=SCOPE):
-    """Return up to count new questions as (question, options, correct, why, link, note).
-    row is one (link, note) pair, a list of them, or None for random saved notes."""
+def fresh_start(chat):
+    if DB:
+        db("DELETE FROM notes WHERE link NOT IN (SELECT link FROM saved)")
+    for link in [l for l in memory_notes if l not in memory_saved]:
+        memory_notes.pop(link)
+    for store in (topics, topic_cache, topic_uses, quizzes, votes, asked):
+        store.clear()
+    tg("sendMessage", chat_id=chat, text="Fresh start done. Send /now or /mcq topic to begin.")
+
+def make_questions(chat, count, row=None):
+    """Return up to count new questions as (question, options, correct, why, link, note)."""
     old, found, used = list(recent_questions(chat)), [], []
     for _ in range(3):
-        rows = row if isinstance(row, list) else [row] if row else []
+        rows = [row] if row else []
         while not row and len(rows) < count:
             r = pick_note()
             if not r or r in rows:
@@ -507,30 +430,19 @@ def make_questions(chat, count, row=None, scope=SCOPE):
         if not rows:
             break
         notes = "\n\n".join(f"NOTE {i}:\n{n[:2800]}" for i, (_, n) in enumerate(rows))
-        avoid = "\n".join("- " + q[:150] for q, _a in (old + used)[-30:])
-        patterns = [next_pattern(chat) for _ in range(count + 2)]
+        avoid = "\n".join(f"- {q[:150]} (answer: {a[:40]})" for q, a in (old + used)[-40:])
         raw = summarize_raw(
-            scope + f"Write exactly {count + 2} different GPSC-style MCQs using only facts in these notes. "
-            f"Spread the questions evenly across all the notes. "
+            SCOPE + f"Write exactly {count + 2} different {'UPSC' if upsc['on'] else 'GPSC'}-style MCQs using only facts in these notes. "
             f"Difficulty level {level['value']} of 7, {LEVELS[level['value']]}. "
-            + pattern_rules(patterns) +
+            + (upsc_rule if upsc["on"] else statement_rule)(count + 2) +
             "Return only a JSON list: "
-            '[{"note": 0, "type": "direct", "question": "...", "options": ["4 strings"], "answer": 0, '
-            '"explanation": "short; for statements say which are false and give the true fact"}]'
+            '[{"note": 0, "question": "...", "options": ["4 strings"], "answer": 0, '
+            '"explanation": "1 or 2 short sentences, only about this question", "statements": false}]'
             + (f"\n\nDo not repeat or reword these; test different facts:\n{avoid}" if avoid else "")
             + "\n\nNOTES:\n" + notes)
-        drafts = [q for q in json.loads(raw[raw.find("["):raw.rfind("]") + 1])
-                  if len(q["options"]) == 4 and 0 <= int(q["answer"]) < 4]
-        passed = checked(drafts, notes)
-        print(f"MCQ drafts: {len(drafts)}, passed check: {len(passed)}", flush=True)
-        for q in passed:
-            fixed = PATTERNS.get(q.get("type"), (None,))[0]
-            options = list(q["options"])
-            if len(options) != 4:
-                continue
+        for q in json.loads(raw[raw.find("["):raw.rfind("]") + 1]):
+            options = q["options"]
             correct = options[int(q["answer"])]
-            if not fixed:
-                random.shuffle(options)
             if len(found) == count or is_repeat(q["question"], correct, old + used):
                 continue
             used.append((q["question"], correct))
@@ -540,40 +452,34 @@ def make_questions(chat, count, row=None, scope=SCOPE):
             break
     return found
 
-def send_questions(chat, questions, numbered, log=True):
+def send_questions(chat, questions, numbered):
     for n, (question, options, correct, why, link, note) in enumerate(questions, 1):
+        if not question.count("\n"):  # statement questions keep the usual choice order
+            random.shuffle(options)
         qid = str(time.time_ns())
         quizzes[qid] = (options.index(correct), options, why, link, note)
         head = f"Q{n}. " if numbered else ""
         body = head + question + "\n\n" + "\n\n".join(f"{l}) {o}" for l, o in zip("ABCD", options))
         tg("sendMessage", chat_id=chat, text=body, reply_markup={"inline_keyboard": [[
             {"text": l, "callback_data": f"a:{qid}:{i}"} for i, l in enumerate("ABCD")]]})
-        if log:
-            log_question(chat, question, correct, options, why)
+        log_question(chat, question, correct)
         if numbered:
             time.sleep(3)
 
 NO_NEW = "No new questions left here for now. Try another topic, or /mcq for a random one."
 
-def ask(chat, row=None, quiet=False):
+def ask(chat, row=None):
     questions = make_questions(chat, 1, row)
     if not questions:
-        if not quiet:
-            tg("sendMessage", chat_id=chat, text=NO_NEW)
-        return False
+        return tg("sendMessage", chat_id=chat, text=NO_NEW)
     send_questions(chat, questions, False)
-    return True
 
-def ask_five(chat, row=None, quiet=False):
-    if not quiet:
-        tg("sendMessage", chat_id=chat, text="🧠 Making 5 questions…")
+def ask_five(chat, row=None):
+    tg("sendMessage", chat_id=chat, text="🧠 Making 5 questions…")
     questions = make_questions(chat, 5, row)
     if not questions:
-        if not quiet:
-            tg("sendMessage", chat_id=chat, text=NO_NEW)
-        return False
+        return tg("sendMessage", chat_id=chat, text=NO_NEW)
     send_questions(chat, questions, True)
-    return True
 
 def next_quiz(chat, make):
     """Stay on this chat's chosen topic; random notes if none is chosen."""
@@ -581,241 +487,47 @@ def next_quiz(chat, make):
         topic = topics.get(chat)
         if not topic:
             return make(chat)
-        if make is ask_five:
-            tg("sendMessage", chat_id=chat, text="🧠 Making 5 questions…")
-        for _ in range(3):  # if one scheme gives nothing usable, move to the next
-            rows = topic_rows(chat, topic, 3 if make is ask_five else 1)
-            if not rows:
-                return
-            if make(chat, rows, quiet=True):
-                return
-        tg("sendMessage", chat_id=chat, text=NO_NEW)
+        row = topic_row(chat, topic)
+        if row:
+            make(chat, row)
     except Exception as e:
         print("quiz failed:", str(e).replace(TOKEN, "***"), flush=True)
         tg("sendMessage", chat_id=chat, text="Couldn't make the quiz. Try again later.")
 
-SCHEME_WORDS = {"scheme", "schemes", "yojana", "yojna", "yojnas", "yojanas", "sarkari", "યોજના", "યોજનાઓ"}
-FILLER_WORDS = {"government", "govt", "gujarat", "gujrat", "india", "indian", "central", "of", "the", "ni", "na",
-                "ગુજરાત", "ભારત"}
-topic_lists, decks = {}, {}
-SCHEME_URL = "https://dbtgujarat.guj.nic.in/scheme/schemelist"
-BUILT_IN = {
-    'Education': "Chief Minister's Scholarship Scheme; RTE Student Assistance; Mukhyamantri Gyan Sadhana Merit Scholarship; PM Poshan Scheme; Shodh Research Scholarship; Shahid Veer Kinariwala Student Group Insurance",
-    'Health and Family Welfare': 'Janani Suraksha Yojana; Janani Shishu Suraksha Karyakram; Kasturba Poshan Sahay Yojana; Namo Shree Yojana; Nikshay Poshan Yojana; Pradhan Mantri Matru Vandana Yojana',
-    'Women and Child Development': 'Destitute Widow Pension Scheme; Scheme for Adolescent Girls; Supplementary Nutrition Programme under ICDS; Swadhar Greh; National Creche Scheme',
-    'Labour and Employment': 'Apprentice Protsahak Stipend Yojana; Mukhyamantri Kaushalya Protsahan Yojana; Shramyogi Accidental Death Assistance',
-    'Food and Civil Supply': 'National Food Security Act Gujarat; Pulses Distribution under PDS Gujarat; Double Fortified Salt Distribution Gujarat; Mukhyamantri Garib Kalyan Package',
-    'Industries and Mines': 'Shri Vajpayee Bankable Yojana; Dattopant Thengadi Artisan Interest Subsidy Scheme; Jyoti Gramodyog Vikas Yojana; Shravan Tirth Darshan Yojana; Kailash Mansarovar Yatra Assistance Gujarat',
-    'Forests and Environment': 'Vruksh Kheti Yojana; Green India Mission Gujarat; National Bamboo Mission Gujarat',
-    'Social Justice and Empowerment': 'Dr. Ambedkar Awas Yojana; Mukhyamantri Bal Seva Yojana; Palak Mata Pita Yojana; Sant Surdas Yojana; Saraswati Sadhana Yojana; Indira Gandhi National Old Age Pension Scheme; PM YASASVI Scholarship',
-    'Agriculture': 'Mukhyamantri Kisan Sahay Yojana; Kisan Parivahan Yojana; Rashtriya Krishi Vikas Yojana; Soil Health Card Scheme; Paramparagat Krishi Vikas Yojana; Pradhan Mantri Matsya Sampada Yojana; Krishi Rahat Package Gujarat',
-    'Tribal Development': 'Vanbandhu Kalyan Yojana; Halpati Housing Scheme; Vidhya Sadhana Bicycle Gift Scheme; Talent Pool School Voucher Scheme; Integrated Dairy Development Project Gujarat',
-    'Sports and Culture': 'Khel Mahakumbh; Shaktidoot Yojana; Khel Pratibha Puraskar Yojana; Guru Shishya Parampara Gujarat',
-}
-scheme_db = [(n.strip(), d) for d, names in BUILT_IN.items() for n in names.split(";")]  # (name, department)
-DEPARTMENT_WORDS = {
-    "agriculture": "Agriculture", "farmer": "Agriculture", "farmers": "Agriculture", "kisan": "Agriculture",
-    "khedut": "Agriculture", "women": "Women", "mahila": "Women", "child": "Women", "tribal": "Tribal",
-    "adivasi": "Tribal", "education": "Education", "health": "Health", "labour": "Labour", "shramik": "Labour",
-    "sports": "Sports", "industry": "Industries", "forest": "Forest", "food": "Food", "social": "Social"}
-
-def parse_schemes(text):
-    """Read 'Department ...: N Scheme(s)' headings and the N names under each."""
-    heads = list(re.finditer(r"([^\n]*Department[^\n:]*?|[^\n]*Climate Change[^\n:]*?)\s*:?\s*(\d+)\s*Scheme\(s\)", text))
-    found = {}
-    for i, head in enumerate(heads):
-        dept = head.group(1).strip(" #*\t")
-        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
-        left = int(head.group(2))
-        for line in text[head.end():end].split("\n"):
-            name = re.sub(r"^[\s*•\-]*(\d+\s*[.)])?\s*", "", line)
-            name = re.sub(r"\(?\b[A-Z]{2,4}\s?-\s?\d+[A-Za-z0-9/]*\)?", "", name)  # budget codes
-            name = re.sub(r"\s+(State|CSS)\s*$", "", " ".join(name.split())).strip(" -*")
-            if left and len(name) > 5 and re.search("[A-Za-z]{3}", name):
-                left -= 1
-                found.setdefault(name, dept)
-    return list(found.items())
-
-def page_texts():
-    try:
-        yield BeautifulSoup(get(SCHEME_URL).text, "html.parser").get_text("\n", strip=True)
-    except Exception as e:
-        print("scheme page failed:", e, flush=True)
-    if TAVILY_KEY:  # second route if the site refuses the server
-        r = requests.post("https://api.tavily.com/extract", headers={"Authorization": f"Bearer {TAVILY_KEY}"},
-                          json={"urls": [SCHEME_URL], "extract_depth": "advanced"}, timeout=90)
-        r.raise_for_status()
-        yield "\n".join(x.get("raw_content") or "" for x in r.json()["results"])
-
-def discover_schemes():
-    """When the portal is down: collect scheme names that trusted pages really print."""
-    found = []
-    for dept in BUILT_IN:
-        try:
-            r = requests.post("https://api.tavily.com/search", headers={"Authorization": f"Bearer {TAVILY_KEY}"},
-                              json={"query": f"Gujarat government {dept} schemes list yojana", "max_results": 6,
-                                    "include_domains": TRUSTED, "include_raw_content": True}, timeout=60)
-            r.raise_for_status()
-            text = "\n\n".join((x.get("raw_content") or x.get("content") or "")[:4000]
-                                for x in r.json()["results"] if trusted(x["url"]))
-            if not text:
-                continue
-            raw = summarize_raw("From the TEXT, list names of schemes run in Gujarat by the Gujarat or India "
-                                "government. Copy each name exactly as written. Skip other states. Return only "
-                                "a JSON list of strings.\n\nTEXT:\n" + text)
-            for name in json.loads(raw[raw.find("["):raw.rfind("]") + 1]):
-                name = " ".join(str(name).split())
-                if 5 < len(name) < 120 and name.lower() in " ".join(text.split()).lower():  # no invented names
-                    found.append((name, dept))
-        except Exception as e:
-            print(f"discovery failed for {dept}:", str(e).replace(TOKEN, "***"), flush=True)
-    return found
-
-def add_schemes(rows):
-    """Merge into the list; a scheme already there is not added twice."""
-    have = {name.lower() for name, _ in scheme_db}
-    new = []
-    for name, dept in rows:
-        if name.lower() not in have:
-            have.add(name.lower())
-            new.append((name, dept))
-    scheme_db.extend(new)
-    if DB:
-        with psycopg.connect(DB) as c:
-            c.cursor().executemany("INSERT INTO scheme_db (name, dept) VALUES (%s,%s) "
-                                   "ON CONFLICT (name) DO UPDATE SET at = now()", rows)
-    return len(new)
-
-def refresh_schemes():
-    """Read the official portal; if it fails, use other trusted sites. Returns (source, new names)."""
-    try:
-        for text in page_texts():
-            rows = parse_schemes(text)
-            if len(rows) >= 200:  # shorter means a broken page
-                return "the official portal", add_schemes(rows)
-    except Exception as e:
-        print("portal failed:", str(e).replace(TOKEN, "***"), flush=True)
-    rows = discover_schemes() if TAVILY_KEY else []
-    if rows:
-        return "other trusted sites", add_schemes(rows)
-    return None, 0
-
-def load_schemes():
-    """At start: use the saved list, and read the portal again if it is missing or over 7 days old."""
-    try:
-        old = True
-        if DB:
-            db("CREATE TABLE IF NOT EXISTS scheme_db (name TEXT PRIMARY KEY, dept TEXT, at TIMESTAMPTZ DEFAULT now())")
-            with psycopg.connect(DB) as c:
-                saved = c.execute("SELECT name, dept FROM scheme_db").fetchall()
-            have = {name.lower() for name, _ in scheme_db}
-            scheme_db.extend(row for row in saved if row[0].lower() not in have)
-            old = db("SELECT coalesce(max(at) < now() - interval '7 days', true) FROM scheme_db")[0]
-        if old:
-            refresh_schemes()
-    except Exception as e:
-        print("scheme list not loaded:", e, flush=True)
-
-def schemes_command(chat, text):
-    if text.startswith("/refresh"):
-        tg("sendMessage", chat_id=chat, text="Looking for schemes. This can take a few minutes…")
-        source, new = refresh_schemes()
-        tg("sendMessage", chat_id=chat, text=f"Added {new} new schemes from {source}." if source else
-           "Couldn't reach any source now. The saved list still works.")
-    counts = Counter(dept for _, dept in scheme_db)
-    tg("sendMessage", chat_id=chat, text=f"{len(gujarat_pool())} schemes for Gujarat questions:\n\n"
-       + "\n".join(f"{d}: {n}" for d, n in counts.most_common()))
-
-def gujarat_pool():
-    return list(dict.fromkeys(GUJARAT_SCHEMES + [name for name, _ in scheme_db]))
-
-def shuffled(names):
-    """Deck order: well-known schemes (asked most) alternate with the rest of the database."""
-    top = [n for n in names if n in GUJARAT_SCHEMES or n in INDIA_SCHEMES]
-    rest = [n for n in names if n not in top]
-    random.shuffle(top)
-    random.shuffle(rest)
-    deck = []
-    while top or rest:
-        deck += [group.pop() for group in (top, rest) if group]
-    return deck[::-1]  # cards are taken from the end
-
-def topic_schemes(topic):
-    """Return (names, trusted). A broad topic gives many schemes; a specific one gives only itself."""
+def topic_row(chat, topic):
+    """Make a note on the asked topic, so the MCQ buttons work on it."""
     words = set(re.findall(r"[^\s,.-]+", topic.lower()))
-    if words <= SCHEME_WORDS | FILLER_WORDS:
+    generic = {"scheme", "schemes", "yojana", "yojna", "yojnas", "yojanas", "government", "govt", "sarkari",
+               "gujarat", "gujrat", "india", "indian", "central", "of", "the", "ni", "યોજના", "ગુજરાત", "ભારત"}
+    if words <= generic:
         if words & {"gujarat", "gujrat", "ગુજરાત"}:
-            return gujarat_pool(), True
-        if words & {"india", "indian", "central", "ભારત"}:
-            return INDIA_SCHEMES, True
-        return list(dict.fromkeys(gujarat_pool() + INDIA_SCHEMES)), True
-    if not words & SCHEME_WORDS:
-        return [topic], False
-    extra = words - SCHEME_WORDS - FILLER_WORDS
-    if words & {"gujarat", "gujrat", "ગુજરાત"} and len(extra) == 1:
-        key_word = DEPARTMENT_WORDS.get(next(iter(extra)))
-        names = [n for n, d in scheme_db if key_word and key_word in d]
-        if names:
-            return names, True
-    if topic.lower() not in topic_lists:
-        try:
-            raw = summarize_raw(
-                SCOPE + f"A student asked for MCQs on '{topic}'. If this is the name of one scheme, return a JSON "
-                "list with only that name. If it is a group of schemes (for example by sector or beneficiary), "
-                "return a JSON list of up to 12 real scheme names in that group. Return only the JSON list.")
-            names = json.loads(raw[raw.find("["):raw.rfind("]") + 1])
-            topic_lists[topic.lower()] = [str(n) for n in names][:12] or [topic]
-        except Exception as e:
-            print("could not list schemes:", str(e).replace(TOKEN, "***"), flush=True)
-            return [topic], False
-    return topic_lists[topic.lower()], False
-
-def topic_rows(chat, topic, want):
-    """Notes for the next question(s). Every scheme in a group gets a turn before any repeats."""
-    names, trusted = topic_schemes(topic)
-    deck = decks.setdefault((chat, topic.lower()), [])
-    rows, tried = [], set()
-    while len(rows) < min(want, len(names)) and len(tried) < len(names):
-        if not deck:
-            deck.extend(shuffled(names))
-        name = deck.pop()
-        if name in tried:
-            continue
-        tried.add(name)
-        row = scheme_note(chat, name, trusted)
-        if row:
-            rows.append(row)
-        elif len(tried) >= want + 2:  # do not search forever
-            break
-    if not rows:
-        tg("sendMessage", chat_id=chat, text="No question this time. Only Gujarat and India schemes with a "
-                                             "trusted source are covered.")
-    return rows
-
-def scheme_note(chat, topic, trusted):
-    """Make (or reuse) a note on one topic, so the MCQ buttons work on it."""
-    if topic.lower() in topic_cache:
-        return topic_cache[topic.lower()]
-    link = "https://www.google.com/search?hl=en&q=" + requests.utils.quote(topic)
-    saved = find_note(key(link))
-    if saved:
-        topic_cache[topic.lower()] = tuple(saved)
-        return topic_cache[topic.lower()]
+            pool = GUJARAT_SCHEMES
+        elif words & {"india", "indian", "central", "ભારત"}:
+            pool = INDIA_SCHEMES
+        else:
+            pool = SCHEMES
+        topic = random.choice(pool)
+    key_name = topic.lower()
+    uses = topic_uses[key_name] = topic_uses.get(key_name, 0) + 1
+    aspect = ASPECTS[(uses - 1) // 3 % len(ASPECTS)]  # new material after every 3 quizzes
+    if (key_name, aspect) in topic_cache:
+        return topic_cache[key_name, aspect]
     tg("sendMessage", chat_id=chat, text=f"📚 Preparing MCQ on {topic}…")
-    prompt = STYLE + f"Give the exam facts on '{topic}'."
-    if not trusted:  # our own scheme lists need no scope check
-        prompt += " If it is about another state's scheme, reply only OUT OF SCOPE in English."
+    prompt = (STYLE + f"Give the exam facts on '{topic}', focusing on {aspect}. Only if it is another state's scheme, "
+              "reply only OUT OF SCOPE in English.")
     try:
-        body = grounded(prompt, [f"{topic} official Gujarat India government"])
+        body = grounded(prompt, [f"{topic} {aspect}"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        tg("sendMessage", chat_id=chat, text=f"Skipped {topic}: no trusted source found.")
-        return None
+        body = summarize_raw(prompt)
+        tg("sendMessage", chat_id=chat, text="⚠️ Not checked by live search. Verify the answers.")
     if body.strip().upper().startswith("OUT OF SCOPE"):
+        tg("sendMessage", chat_id=chat, text="Only Gujarat and Government of India schemes are covered.")
         return None
+    link = "https://www.google.com/search?q=" + requests.utils.quote(f"{topic} {aspect}")
     note = f"📌 <b>{html.escape(topic)}</b>\n\n{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
     save_note(link, note)
-    topic_cache[topic.lower()] = link, note
+    topic_cache[key_name, aspect] = link, note
     return link, note
 
 def quiz_command(chat, text):
@@ -879,15 +591,6 @@ def quiz_tap(cb, chat):
                 {"text": "👥 Responses", "callback_data": f"w:{qid}"}],
                [{"text": "Next question ▶", "callback_data": "next"},
                 {"text": "🧠 5 MCQs", "callback_data": "five"}]]
-    if note == "exam":
-        buttons[-1] = [{"text": "Next exam question ▶", "callback_data": "enext"},
-                       {"text": "🧠 5 exam MCQs", "callback_data": "efive"}]
-    if note == "latest":
-        buttons[-1] = [{"text": "Next latest question ▶", "callback_data": "lnext"},
-                       {"text": "🧠 5 latest MCQs", "callback_data": "lfive"}]
-    if note == "book":
-        buttons[-1] = [{"text": "Next book question ▶", "callback_data": "bnext"},
-                       {"text": "🧠 5 book MCQs", "callback_data": "bfive"}]
     tg("editMessageText", chat_id=chat, message_id=cb["message"]["message_id"],
        text=f"{question}\n\n👥 Answered: {names}"[:4096], reply_markup={"inline_keyboard": buttons})
 
@@ -922,8 +625,6 @@ def answer(cb):
     chat = str(cb["message"]["chat"]["id"])
     row = find_note(cb["data"][2:]) if cb["data"][:2] in ("q:", "s:", "f:") else None
     toast = ""
-    if chat in CHATS and cb["data"].startswith(("T:", "N:", "E:")):
-        return test_tap(cb, chat)
     if chat in CHATS and cb["data"].startswith(("a:", "v:", "w:")):
         return quiz_tap(cb, chat)
     if chat in CHATS and cb["data"].startswith("s:") and row:
@@ -932,15 +633,9 @@ def answer(cb):
         toast = "Saved ✅ See /saved"
     tg("answerCallbackQuery", callback_query_id=cb["id"], text=toast)
     if chat not in CHATS or cb["data"].startswith("s:"): return
+    if cb["data"] == "z:yes":
+        return fresh_start(chat) if chat == CHAT_ID else None
     if cb["data"].startswith("d:"): return set_level(chat, "/level " + cb["data"][2:])
-    if cb["data"][:2] in ("t:", "y:", "k:", "j:"): return toggle_item(chat, cb)
-    if cb["data"][:2] == "u:": return delete_book(chat, cb["data"][2:], "test")
-    if cb["data"][:2] == "z:": return delete_book(chat, cb["data"][2:])
-    if cb["data"] in ("bnext", "bfive"): return book_quiz(chat, 1 if cb["data"] == "bnext" else 5)
-    if cb["data"] in ("lnext", "lfive"): return latest_quiz(chat, 1 if cb["data"] == "lnext" else 5)
-    if cb["data"] in ("enext", "efive"): return exam_quiz(chat, 1 if cb["data"] == "enext" else 5)
-    if cb["data"].startswith("g:"): return set_repeat(chat, "/repeat " + cb["data"][2:])
-    if cb["data"].startswith("x:"): return revise_command(chat, "/revise " + cb["data"][2:])
     if cb["data"].startswith("l:"): return set_language(chat, "/lang " + cb["data"][2:])
     if cb["data"].startswith("q:"): return ask(chat, row)
     if cb["data"].startswith("f:"): return ask_five(chat, row)
@@ -987,10 +682,7 @@ def answer(cb):
 GUJARAT_SCHEMES = ["Namo Lakshmi Yojana", "Namo Saraswati Vigyan Sadhana Yojana", "Vahli Dikri Yojana",
     "Mukhyamantri Yuva Swavalamban Yojana", "Kunwarbai Nu Mameru Yojana", "Mukhyamantri Matrushakti Yojana",
     "Ganga Swarupa Arthik Sahay Yojana", "Kisan Suryoday Yojana", "Manav Garima Yojana",
-    "Vanbandhu Kalyan Yojana", "Sujalam Sufalam Jal Abhiyan", "PMJAY-MA health scheme Gujarat",
-    "Mukhyamantri Kanya Kelavani Nidhi", "Sat Phera Samuh Lagna Yojana", "Palak Mata Pita Yojana",
-    "Dudh Sanjivani Yojana", "Sagarkhedu Sarvangi Kalyan Yojana", "Shramik Annapurna Yojana Gujarat",
-    "Mukhyamantri Kisan Sahay Yojana", "Mukhyamantri Amrutam Yojana"]
+    "Vanbandhu Kalyan Yojana", "Sujalam Sufalam Jal Abhiyan", "PMJAY-MA health scheme Gujarat"]
 INDIA_SCHEMES = ["PM-KISAN", "Ayushman Bharat PM-JAY", "PM Awas Yojana", "Jal Jeevan Mission",
     "VB-G RAM G rural employment scheme", "PM Ujjwala Yojana", "PM Mudra Yojana", "PM Jan Dhan Yojana",
     "PM Vishwakarma", "PM Surya Ghar Muft Bijli Yojana", "Poshan Abhiyaan", "Atal Pension Yojana"]
@@ -1018,23 +710,7 @@ def groq_search(prompt):
         print(model, last, flush=True)
     raise RuntimeError(last)
 
-# government sites first; these others are used when official pages are missing or unreachable
-TRUSTED = ["gov.in", "nic.in", "vikaspedia.in", "newsonair.gov.in", "thehindu.com", "indianexpress.com",
-           "pib.gov.in", "business-standard.com", "livemint.com", "downtoearth.org.in", "deshgujarat.com",
-           "drishtiias.com", "prsindia.org"]
-UNVERIFIED = "Couldn't confirm this from a trusted source right now, so I won't guess. Try again later."
-
-def host_of(url):
-    return (urlparse(url).hostname or "").lower()
-
-def official(url):
-    return host_of(url).endswith((".gov.in", ".nic.in"))
-
-def trusted(url):
-    return any(host_of(url) == d or host_of(url).endswith("." + d) for d in TRUSTED)
-
 def grounded(prompt, queries):
-    """Facts from trusted sites only. Raises if none can be found; never answers from AI memory."""
     try:
         return tavily_answer(prompt, queries)
     except Exception as e:
@@ -1043,42 +719,32 @@ def grounded(prompt, queries):
     if not GROQ_KEY:
         raise RuntimeError(why + " | GROQ_API_KEY not set")
     try:
-        body = groq_search(prompt + " Search the web first. Use official .gov.in pages, or if they are not "
-                           "reachable only these sites: " + ", ".join(TRUSTED) + ". List the source links. "
-                           "Leave out any fact you cannot find there." + lang_rule(""))
+        body = groq_search(prompt + " Search the web first, prefer .gov.in pages, and list the source links."
+                           + lang_rule(""))
     except Exception as e:
         raise RuntimeError(f"{why} | {e}")
-    if not any(trusted(u) for u in re.findall(r"https?://[^\s)\]>]+", body)):
-        raise RuntimeError(why + " | Groq gave no trusted source")
     return body + "\n\n🔎 Live search by Groq"
 
 def tavily_answer(prompt, queries):
-    """Search trusted sites, then let Gemini write ONLY from what was found."""
+    """Search the web, then let Gemini write ONLY from what was found."""
     if not TAVILY_KEY:
         raise RuntimeError("TAVILY_API_KEY is not set")
     pages, titles = {}, {}
     for q in queries:
-        for limit in ({"include_domains": TRUSTED}, {}):  # second try if the site filter finds nothing
-            r = requests.post("https://api.tavily.com/search",
-                headers={"Authorization": f"Bearer {TAVILY_KEY}"},
-                json={"query": q, "max_results": 8, "include_raw_content": True, **limit}, timeout=60)
-            r.raise_for_status()
-            good = [x for x in r.json()["results"] if trusted(x["url"])]
-            for x in sorted(good, key=lambda x: not official(x["url"]))[:5]:
-                titles[x["url"]] = re.sub(r"[\[\]\n]", " ", x.get("title") or "Source")[:90]
-                pages[x["url"]] = (x.get("raw_content") or x.get("content") or "")[:6000]
-            if good:
-                break
-    for url, title, text in site_pages(queries[0]):
-        pages[url], titles[url] = text, title
+        r = requests.post("https://api.tavily.com/search",
+            headers={"Authorization": f"Bearer {TAVILY_KEY}"},
+            json={"query": q, "max_results": 5, "include_raw_content": True}, timeout=60)
+        r.raise_for_status()
+        for x in r.json()["results"]:
+            titles[x["url"]] = re.sub(r"[\[\]\n]", " ", x.get("title") or "Source")[:90]
+            pages[x["url"]] = (x.get("raw_content") or x.get("content") or "")[:6000]
     if not pages:
-        raise RuntimeError("no trusted source found")
-    ordered = sorted(pages, key=lambda u: not official(u))
-    sources = "\n\n".join(f"SOURCE {u}\n{pages[u]}" for u in ordered)
-    body = summarize_raw(prompt + "\nUse ONLY the sources below, not your memory. When they disagree, official "
-                         "(.gov.in) sources win; if there is no official one, leave that detail out.\n\n" + sources)
-    return body + "\n\n🔗 Sources checked:\n" + "\n".join(f"📄 [{titles[u]}]({u})" for u in ordered[:6] if u.startswith("http")) \
-        + "".join(f"\n📄 {titles[u]} (your PDF)" for u in ordered if u.startswith("file:"))
+        raise RuntimeError("search returned nothing")
+    sources = "\n\n".join(f"SOURCE {u}\n{t}" for u, t in pages.items())
+    body = summarize_raw(prompt + "\nUse ONLY the sources below, not your memory. Prefer government (.gov.in) "
+                         "sources. If a detail is missing or sources disagree, say 'not confirmed'.\n\n" + sources)
+    links = sorted(pages, key=lambda u: ".gov.in" not in u)[:4]
+    return body + "\n\n🔗 Sources checked:\n" + "\n".join(f"📄 [{titles[u]}]({u})" for u in links)
 
 TABLE = re.compile(r"(?:^[ \t]*\|.*\|[ \t]*(?:\n|$)){2,}", re.M)
 
@@ -1159,7 +825,7 @@ def days_command(chat, text):
             f"{m} national and world days theme first observed", f"Gujarat special days {m}")])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        return tg("sendMessage", chat_id=chat, text=UNVERIFIED)
+        answer_text = "⚠️ Not checked by live search. Verify, especially themes.\n\n" + summarize_raw(prompt)
     send_long(chat, answer_text)
 
 def appointments_command(chat, text):
@@ -1174,7 +840,13 @@ def appointments_command(chat, text):
             f"Gujarat new appointment takes charge {period}", f"PIB appointment succeeds {end:%B %Y}"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        return tg("sendMessage", chat_id=chat, text=UNVERIFIED)
+        query = f"(appointed+OR+takes+charge)+(India+OR+Gujarat)+after:{start}+before:{end + timedelta(days=1)}"
+        feed = get("https://news.google.com/rss/search?q=" + query + "&hl=en-IN&gl=IN&ceid=IN:en")
+        news = "\n".join(e.title for e in feedparser.parse(feed.content).entries[:40])
+        if not news:
+            return tg("sendMessage", chat_id=chat, text="No appointment news found for those dates.")
+        answer_text = ("⚠️ Made from headlines only, so details may be missing.\n\n" + summarize_raw(
+            prompt + " Use ONLY these headlines and skip anything not in them:\n" + news))
     send_long(chat, answer_text)
 
 def scheme_index():
@@ -1193,15 +865,16 @@ def scheme_command(chat, text):
               "launch date; background and aim; eligibility; benefits; funding; how to apply; "
               "latest changes; exam facts to remember.")
     prompt += " If this is another state's scheme, reply only OUT OF SCOPE in English."
+    checked = True
     try:
         body = grounded(prompt, [f"{name} official eligibility benefits how to apply",
                                  f"{name} latest changes {today().year}"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        return tg("sendMessage", chat_id=chat, text=UNVERIFIED)
+        checked, body = False, summarize_raw(prompt)
     if body.strip().upper().startswith("OUT OF SCOPE"):
         return tg("sendMessage", chat_id=chat, text="Only Gujarat and Government of India schemes are covered.")
-    warning = ""
+    warning = "" if checked else "⚠️ Not checked by live search. Confirm on the official site.\n\n"
     link = "https://www.google.com/search?q=" + requests.utils.quote(name + " official site")
     note = f"📌 <b>{html.escape(name)}</b>\n\n{html.escape(warning)}{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}"
     save_note(link, note)
@@ -1226,7 +899,8 @@ def day_command(chat, text):
                                  f"{name} history first observed"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        return tg("sendMessage", chat_id=chat, text=UNVERIFIED)
+        body = (f"⚠️ Live search failed ({str(e)[:300]}). This is from AI memory, so verify it.\n\n"
+                + summarize_raw(prompt))
     send_long(chat, body)
 
 def learn_command(chat, text):
@@ -1244,7 +918,8 @@ def learn_command(chat, text):
                                  f"{topic} latest {today().year}", f"{topic} Gujarat"])
     except Exception as e:
         print("search unavailable:", e, flush=True)
-        return tg("sendMessage", chat_id=chat, text=UNVERIFIED)
+        warning = "⚠️ Not checked by live search. Verify before memorising.\n\n"
+        body = summarize_raw(prompt.replace("Write references as [page title](url).", ""))
     link = "https://www.google.com/search?q=" + requests.utils.quote(topic)
     save_note(link, f"📌 <b>{html.escape(topic)}</b>\n\n{html.escape(warning)}"
                     f"{rich(flatten(body)[:2800].rsplit(chr(10), 1)[0])}")
@@ -1253,740 +928,7 @@ def learn_command(chat, text):
          {"text": "🧠 5 MCQs", "callback_data": "f:" + key(link)}],
         [{"text": "🔖 Save", "callback_data": "s:" + key(link)}]]})
 
-# ---------- your own sources, syllabus and /exammcq ----------
-my_items, attached, page_cache, exam_decks, exam_notes = {}, {"doc": None}, {}, {}, {}
-EXAM_LIKE = "GPSC, GSSSB, UPSC or similar Indian government exams"
-
-def items_table():
-    db("CREATE TABLE IF NOT EXISTS my_items (id TEXT PRIMARY KEY, kind TEXT, name TEXT, data TEXT, "
-       "active BOOLEAN DEFAULT TRUE)")
-
-def items(kind, active_only=False):
-    if DB:
-        items_table()
-        with psycopg.connect(DB) as c:
-            rows = c.execute("SELECT id, name, data, active FROM my_items WHERE kind=%s ORDER BY name",
-                             (kind,)).fetchall()
-        found = [{"id": i, "name": n, "data": json.loads(d), "active": a} for i, n, d, a in rows]
-    else:
-        found = sorted((v for v in my_items.values() if v["kind"] == kind), key=lambda v: v["name"])
-    return [x for x in found if x["active"] or not active_only]
-
-def put_item(kind, name, data):
-    ident = key(kind + name.lower())
-    if DB:
-        items_table()
-        db("INSERT INTO my_items VALUES (%s,%s,%s,%s,TRUE) ON CONFLICT (id) DO UPDATE SET "
-           "data = EXCLUDED.data, active = TRUE", (ident, kind, name, json.dumps(data, ensure_ascii=False)))
-    else:
-        my_items[ident] = {"id": ident, "kind": kind, "name": name, "data": data, "active": True}
-
-def tick_buttons(kind, prefix):
-    return {"inline_keyboard": [[{"text": ("✅ " if x["active"] else "⬜ ") + x["name"][:40],
-                                  "callback_data": f"{prefix}:{x['id']}"}] for x in items(kind)]}
-
-def toggle_item(chat, cb):
-    prefix, ident = cb["data"].split(":")
-    if DB:
-        db("UPDATE my_items SET active = NOT active WHERE id=%s", (ident,))
-    elif ident in my_items:
-        my_items[ident]["active"] = not my_items[ident]["active"]
-    tg("editMessageReplyMarkup", chat_id=chat, message_id=cb["message"]["message_id"],
-       reply_markup=tick_buttons({"t": "site", "y": "syllabus", "k": "book", "j": "test"}[prefix], prefix))
-
-def remove_item(chat, text):
-    command, _, name = text.partition(" ")
-    kind = "syllabus" if "syllabus" in command else "book" if "book" in command else "test" if "test" in command else "site"
-    hit = [x for x in items(kind) if x["name"].lower() == name.strip().lower()]
-    if not hit:
-        return tg("sendMessage", chat_id=chat, text=f"Write the exact name, like: {command} My Name")
-    if DB: db("DELETE FROM my_items WHERE id=%s", (hit[0]["id"],))
-    else: my_items.pop(hit[0]["id"], None)
-    tg("sendMessage", chat_id=chat, text=f"Removed {hit[0]['name']}.")
-
-def parse_json(raw, open_, close):
-    return json.loads(raw[raw.find(open_):raw.rfind(close) + 1])
-
-def pdf_bytes(doc):
-    if doc.get("file_size", 0) > 20 * 1024 * 1024:
-        raise RuntimeError("PDF is over 20 MB. Split it and send again.")
-    path = tg("getFile", file_id=doc["file_id"])["file_path"]
-    r = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=120)
-    r.raise_for_status()
-    return r.content
-
-def pdf_ask(data, prompt):
-    r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
-        headers={"x-goog-api-key": GEMINI_KEY},
-        json={"contents": [{"parts": [
-            {"inline_data": {"mime_type": "application/pdf", "data": base64.b64encode(data).decode()}},
-            {"text": prompt}]}], "generationConfig": {"maxOutputTokens": 32768}}, timeout=300)
-    r.raise_for_status()
-    return "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"]).strip()
-
-def read_url(url):
-    """Text of a web page, RSS feed or online PDF."""
-    if url in page_cache and time.time() - page_cache[url][0] < 3600:
-        return page_cache[url][1]
-    text = ""
-    try:
-        r = get(url)
-        if "pdf" in r.headers.get("content-type", "") or url.lower().endswith(".pdf"):
-            text = pdf_ask(r.content, "Write out the facts in this PDF as plain text.")
-        else:
-            feed = feedparser.parse(r.content)
-            if feed.entries:
-                text = "\n".join(f"{e.get('title', '')}. {e.get('summary', '')}" for e in feed.entries[:40])
-                text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
-            else:
-                text = BeautifulSoup(r.content, "html.parser").get_text(" ", strip=True)
-    except Exception as e:
-        print("could not open", url, str(e)[:200], flush=True)
-    if len(text) < 200 and TAVILY_KEY:  # some sites refuse the server; ask the search service
-        try:
-            r = requests.post("https://api.tavily.com/extract", headers={"Authorization": f"Bearer {TAVILY_KEY}"},
-                              json={"urls": [url]}, timeout=60)
-            r.raise_for_status()
-            text = " ".join(x.get("raw_content") or "" for x in r.json()["results"]) or text
-        except Exception as e:
-            print("extract failed:", str(e)[:200], flush=True)
-    page_cache[url] = time.time(), text[:30000]
-    return text[:30000]
-
-X_TOKEN = os.getenv("X_BEARER_TOKEN")  # paid X API key; without it X handles can't be read
-social_cache, x_ids = {}, {}
-
-def social(text):
-    """('telegram' or 'x', handle) if the text is a channel link, profile link or @handle."""
-    m = re.search(r"(?:https?://)?(?:www\.)?(?:t|telegram)\.me/(?:s/)?([A-Za-z]\w{3,31})\b", text)
-    if m:
-        return "telegram", m.group(1)
-    m = re.search(r"(?:https?://)?(?:www\.)?\b(?:x|twitter)\.com/(\w{1,15})\b", text) \
-        or re.search(r"(?<![\w.])@(\w{1,15})\b", text)
-    return ("x", m.group(1)) if m else None
-
-def social_address(kind, handle):
-    return f"https://t.me/s/{handle}" if kind == "telegram" else f"https://x.com/{handle}"
-
-def telegram_posts(handle):
-    """Newest first, from the channel's public web preview."""
-    soup = BeautifulSoup(get(social_address("telegram", handle)).text, "html.parser")
-    posts = []
-    for box in soup.select(".tgme_widget_message_wrap"):
-        body, when = box.select_one(".tgme_widget_message_text"), box.select_one("time[datetime]")
-        if body:
-            posts.append(f"[{when['datetime'][:10] if when else ''}] {body.get_text(' ', strip=True)}")
-    return posts[::-1]
-
-def x_posts(handle):
-    def call(path, **params):
-        r = requests.get("https://api.x.com/2/" + path, params=params,
-                         headers={"Authorization": f"Bearer {X_TOKEN}"}, timeout=30)
-        r.raise_for_status()
-        return r.json()
-    if handle not in x_ids:
-        x_ids[handle] = call(f"users/by/username/{handle}")["data"]["id"]
-    data = call(f"users/{x_ids[handle]}/tweets", max_results=10, exclude="retweets,replies",
-                **{"tweet.fields": "created_at"}).get("data", [])
-    return [f"[{t.get('created_at', '')[:10]}] {t['text']}" for t in data]
-
-def social_posts(kind, handle):
-    keep = 1800 if kind == "telegram" else 6 * 3600  # X charges for every post read
-    cached = social_cache.get((kind, handle))
-    if cached and time.time() - cached[0] < keep:
-        return cached[1]
-    posts = telegram_posts(handle) if kind == "telegram" else x_posts(handle)
-    text = "\n".join(posts)[:12000]
-    social_cache[(kind, handle)] = time.time(), text
-    return text
-
-def latest_quiz(chat, count):
-    """Questions from the newest posts of ticked Telegram and X sources."""
-    feeds = [x for x in items("site", active_only=True) if x["data"].get("social")]
-    if not feeds:
-        return tg("sendMessage", chat_id=chat, text="Add or tick a Telegram channel first: /addsite Name t.me/channel")
-    tg("sendMessage", chat_id=chat, text="📰 Reading the latest posts…")
-    rows = []
-    for feed in random.sample(feeds, min(3, len(feeds))):
-        try:
-            posts = social_posts(*feed["data"]["social"])
-            body = summarize_raw(
-                "From these posts keep only facts an Indian or Gujarat government exam (GPSC, GSSSB, UPSC) could "
-                "ask, newest first, with dates. Use only what the posts say. Drop greetings, praise and other "
-                "states' schemes. If nothing is useful, reply only NONE.\n\nPOSTS:\n" + posts[:6000]) if posts else "NONE"
-            if not body.strip().upper().startswith("NONE"):
-                rows.append((social_address(*feed["data"]["social"]), f"{feed['name']}\n{body[:2800]}"))
-        except Exception as e:
-            print("latest posts failed:", str(e).replace(TOKEN, "***")[:200], flush=True)
-    questions = make_questions(chat, count, rows, scope="Ask about recent news in these notes. ") if rows else []
-    if not questions:
-        return tg("sendMessage", chat_id=chat, text="Nothing new and exam-useful in those posts right now.")
-    send_questions(chat, [q[:5] + ("latest",) for q in questions], count > 1)
-
-def read_command(chat, text):
-    """A PDF is read only when asked: caption /read, or reply /read to it."""
-    if not attached["doc"]:
-        return tg("sendMessage", chat_id=chat, text="Attach a PDF with the caption /read, or reply /read to a PDF.")
-    try:
-        pakshik(chat, attached["doc"])
-    except Exception as e:
-        print("pdf failed:", str(e).replace(TOKEN, "***"), flush=True)
-        tg("sendMessage", chat_id=chat, text="Couldn't process that PDF. Check the Render log.")
-
-def latest_command(chat, text):
-    value = text.partition(" ")[2].strip()
-    latest_quiz(chat, min(max(int(value), 1), 5) if value.isdigit() else 1)
-
-def web_search(query, limit=4, **extra):
-    r = requests.post("https://api.tavily.com/search", headers={"Authorization": f"Bearer {TAVILY_KEY}"},
-                      json={"query": query, "max_results": limit, "include_raw_content": True, **extra},
-                      timeout=60)
-    r.raise_for_status()
-    return r.json()["results"]
-
-def site_pages(query):
-    """(address, title, text) from every ticked source that has something on this query."""
-    words = {w for w in re.findall(r"\w{4,}", query.lower()) if not w.isdigit()}
-    score = lambda t: sum(w in t.lower() for w in words)
-    found = []
-    for site in items("site", active_only=True)[:6]:
-        name, data = site["name"], site["data"]
-        try:
-            if data.get("text"):  # an uploaded PDF
-                chunks = [data["text"][i:i + 1500] for i in range(0, len(data["text"]), 1500)]
-                best = [c for c in sorted(chunks, key=score, reverse=True)[:3] if score(c)]
-                if best:
-                    found.append(("file:" + site["id"], name, "\n".join(best)))
-                continue
-            if data.get("social"):
-                text = social_posts(*data["social"])
-                if text:
-                    found.append((social_address(*data["social"]), name, text[:5000]))
-                continue
-            url = data["url"]
-            if urlparse(url).path.strip("/"):  # a particular page or feed
-                text = read_url(url)
-                if score(text):
-                    found.append((url, name, text[:6000]))
-            if TAVILY_KEY:
-                for x in web_search(query, 2, include_domains=[host_of(url).removeprefix("www.")]):
-                    text = x.get("raw_content") or x.get("content") or ""
-                    found.append((x["url"], name, text[:4000]))
-        except Exception as e:
-            print(f"source {name} failed:", str(e).replace(TOKEN, "***")[:200], flush=True)
-    return found
-
-def add_site(chat, text):
-    rest = text.partition(" ")[2].strip()
-    doc = attached["doc"]
-    match = re.search(r"https?://\S+|\b(?:[\w-]+\.)+[a-z]{2,}(?:/\S*)?", rest, re.I)
-    url = match.group(0).rstrip(".,)") if match else ""
-    name = (rest.replace(match.group(0), "") if match else rest).strip(" -:|=,")
-    feed = None if doc else social(rest)
-    if re.search(r"(?:t|telegram)\.me/(?:\+|joinchat)", rest):
-        return tg("sendMessage", chat_id=chat, text="That is a private invite link. Only public channels work.")
-    if feed:
-        kind, handle = feed
-        if kind == "x" and not X_TOKEN:
-            return tg("sendMessage", chat_id=chat, text="X needs a paid API key. Add X_BEARER_TOKEN in Render, "
-                                                        "then try again. Telegram channels work without one.")
-        name = re.sub(r"\S*(?:t\.me|telegram\.me|x\.com|twitter\.com)/\S+|@\w+", "", rest).strip(" -:|=,") or handle
-        tg("sendMessage", chat_id=chat, text=f"Checking {name}…")
-        sample = social_posts(kind, handle)
-        if not sample:
-            return tg("sendMessage", chat_id=chat, text="Not added: no public posts could be read.")
-        verdict = parse_json(summarize_raw(
-            f"Do these posts often carry facts useful for {EXAM_LIKE}, from a reasonably reliable account? "
-            'Return only JSON: {"useful": true, "reason": "one short line"}\n\nPOSTS:\n' + sample[:5000]), "{", "}")
-        if verdict.get("useful") is not True:
-            return tg("sendMessage", chat_id=chat, text=f"Not added: {verdict.get('reason', 'not useful for exams')}")
-        data = {"social": [kind, handle]}
-    elif doc:
-        name = name or doc.get("file_name", "PDF")[:40]
-        tg("sendMessage", chat_id=chat, text=f"Reading {name}…")
-        sample = pdf_ask(pdf_bytes(doc), f"Write out, as plain text, only the facts useful for {EXAM_LIKE}. "
-                                         "If there are none, reply only NONE.")
-        if sample.upper().startswith("NONE"):
-            return tg("sendMessage", chat_id=chat, text="Not added: I found nothing useful for exams in it.")
-        data = {"text": sample[:200000]}
-    else:
-        if not url and name and TAVILY_KEY:  # only a name was given: find the site
-            results = web_search(name + " official website", 1)
-            url = "https://" + host_of(results[0]["url"]) if results else ""
-        if not url:
-            return tg("sendMessage", chat_id=chat,
-                      text="Use: /addsite Name website (or attach a PDF with the caption /addsite Name)")
-        url = url if url.startswith("http") else "https://" + url
-        name = name or host_of(url).removeprefix("www.")
-        tg("sendMessage", chat_id=chat, text=f"Checking {name} ({url})…")
-        sample = read_url(url)
-        if len(sample) < 200 and TAVILY_KEY:
-            sample = " ".join(x.get("content") or "" for x in
-                              web_search("general knowledge", 5, include_domains=[host_of(url)]))
-        if not sample:
-            return tg("sendMessage", chat_id=chat, text="Not added: I couldn't read anything from it.")
-        verdict = parse_json(summarize_raw(
-            f"Is this website a reasonably reliable source of facts useful for {EXAM_LIKE}? Encyclopedias, "
-            "government, education and serious news sites count. Shopping, entertainment, gossip, ads and "
-            'spam do not. Return only JSON: {"useful": true, "reason": "one short line"}\n\n'
-            f"ADDRESS: {url}\nSAMPLE TEXT:\n{sample[:5000]}"), "{", "}")
-        if verdict.get("useful") is not True:
-            return tg("sendMessage", chat_id=chat, text=f"Not added: {verdict.get('reason', 'not useful for exams')}")
-        data = {"url": url}
-    put_item("site", name[:60], data)
-    tg("sendMessage", chat_id=chat, text="Added ✅ Tap a source to tick or untick it:",
-       reply_markup=tick_buttons("site", "t"))
-
-def sites_command(chat, text):
-    if not items("site"):
-        return tg("sendMessage", chat_id=chat, text="No sources yet. Use: /addsite Wikipedia wikipedia.org")
-    tg("sendMessage", chat_id=chat, text="Ticked sources are searched too:", reply_markup=tick_buttons("site", "t"))
-
-def syllabus_command(chat, text):
-    name, doc = text.partition(" ")[2].strip(), attached["doc"]
-    if not doc:
-        if name or not items("syllabus"):
-            return tg("sendMessage", chat_id=chat,
-                      text="Attach the syllabus PDF with the caption: /syllabus Exam Name")
-        return tg("sendMessage", chat_id=chat, text="Ticked syllabuses are used by /exammcq:",
-                  reply_markup=tick_buttons("syllabus", "y"))
-    name = (name or doc.get("file_name", "Exam").rsplit(".", 1)[0])[:60]
-    tg("sendMessage", chat_id=chat, text=f"Reading the {name} syllabus…")
-    topics = parse_json(pdf_ask(pdf_bytes(doc),
-        "If this is an exam syllabus, list its subject topics, each specific enough to search and understandable "
-        "on its own, up to 200, covering every section. Skip instructions and marking rules. Return only a JSON "
-        "list of strings. If it is not a syllabus, return []."), "[", "]")
-    if not topics:
-        return tg("sendMessage", chat_id=chat, text="Not added: I couldn't find syllabus topics in this PDF.")
-    put_item("syllabus", name, {"topics": [str(t)[:200] for t in topics][:200]})
-    tg("sendMessage", chat_id=chat, text=f"Added {len(topics)} topics ✅ Then send /exammcq",
-       reply_markup=tick_buttons("syllabus", "y"))
-
-def exam_note(name, topic):
-    """Current facts on one syllabus topic, plus past-question samples for style. Kept for 6 hours."""
-    cached = exam_notes.get((name, topic))
-    if cached and time.time() - cached[0] < 6 * 3600:
-        return cached[1]
-    body = grounded(
-        f"Make exam notes for '{name}' on the syllabus topic '{topic}': the most asked facts, and recent "
-        "developments and official government news about it. Keep only what this exam could ask; drop ads, "
-        "opinion and trivia. If nothing in the sources is useful for this exam, reply only NOT USEFUL.",
-        [f"{topic} {name} important facts", f"{topic} latest government news {today().year}"])
-    if body.strip().upper().startswith("NOT USEFUL"):
-        return None
-    style = ""
-    try:
-        samples = web_search(f"{name} previous year questions {topic}", 3) if TAVILY_KEY else []
-        style = "\n".join((x.get("raw_content") or x.get("content") or "")[:1200] for x in samples)
-    except Exception as e:
-        print("past questions not found:", str(e)[:200], flush=True)
-    link = "https://www.google.com/search?q=" + requests.utils.quote(topic) + "&exam=1"
-    result = (link, f"{topic}\n{flatten(body)[:2800]}"), style
-    exam_notes[(name, topic)] = time.time(), result
-    return result
-
-def exam_quiz(chat, count, wanted=""):
-    """Questions from the ticked syllabus. These notes are never mixed into /mcq."""
-    chosen = items("syllabus", active_only=True)
-    if not chosen:
-        return tg("sendMessage", chat_id=chat, text="Add or tick a syllabus first: /syllabus")
-    tg("sendMessage", chat_id=chat, text="📚 Preparing exam questions. This can take a minute…")
-    syllabus = random.choice(chosen)
-    name, topics = syllabus["name"], syllabus["data"]["topics"]
-    if wanted:
-        topics = [t for t in topics if wanted.lower() in t.lower()] or [wanted]
-    deck = exam_decks.setdefault((chat, syllabus["id"], wanted.lower()), [])
-    normal = exam["value"]
-    exam["value"] = next((e for e in ("gsssb", "gpsc", "upsc") if e in name.lower()), normal)
-    try:
-        for _ in range(3):
-            rows, styles, used = [], "", []
-            for _ in range(min(3 if count > 1 else 1, len(topics))):
-                if not deck:
-                    deck.extend(random.sample(topics, len(topics)))
-                topic = deck.pop()
-                try:
-                    result = exam_note(name, topic)
-                except Exception as e:
-                    print("exam note failed:", str(e).replace(TOKEN, "***")[:300], flush=True)
-                    continue
-                if result:
-                    rows.append(result[0])
-                    styles += result[1][:2000]
-                    used.append(topic)
-            if not rows:
-                continue
-            scope = f"These are for the exam '{name}'. Ask only what that exam would really ask. "
-            if styles:
-                scope += ("Copy only the STYLE of these past-question samples, never their facts or wording:\n"
-                          f"{styles[:4000]}\nEND OF SAMPLES. ")
-            questions = make_questions(chat, count, rows, scope=scope)
-            if questions:
-                tg("sendMessage", chat_id=chat, text=f"🎯 {name}: " + "; ".join(used))
-                return send_questions(chat, [q[:5] + ("exam",) for q in questions], count > 1)
-        tg("sendMessage", chat_id=chat, text="Couldn't make a reliable question right now. Try again later.")
-    finally:
-        exam["value"] = normal
-
-def exam_command(chat, text):
-    words = text.split()[1:]
-    count = 1
-    if words and words[0].isdigit():
-        count = min(max(int(words.pop(0)), 1), 5)
-    exam_quiz(chat, count, " ".join(words))
-
-# ---------- books: /addbook, /books, /removebook, /bookmcq ----------
-PAGES_PER_PART, BOOK_LIMIT_MB = 10, 100
-book_lock = threading.Lock()  # one book is read at a time
-
-def update_book(ident, data):
-    """Save progress without changing the tick. False if the book was removed meanwhile."""
-    if DB:
-        with psycopg.connect(DB) as c:
-            return c.execute("UPDATE my_items SET data=%s WHERE id=%s",
-                             (json.dumps(data, ensure_ascii=False), ident)).rowcount > 0
-    if ident not in my_items:
-        return False
-    my_items[ident]["data"] = data
-    return True
-
-def direct_link(url):
-    m = re.search(r"drive\.google\.com/(?:file/d/|open\?id=|uc\?.*?id=)([\w-]+)", url)
-    return f"https://drive.usercontent.google.com/download?id={m.group(1)}&export=download&confirm=t" if m else url
-
-def download_book(url, path):
-    with requests.get(direct_link(url), headers=UA, stream=True, timeout=120) as r:
-        r.raise_for_status()
-        size = 0
-        with open(path, "wb") as f:
-            for piece in r.iter_content(1 << 20):
-                size += len(piece)
-                if size > BOOK_LIMIT_MB << 20:
-                    raise RuntimeError(f"Book is over {BOOK_LIMIT_MB} MB. Split it into parts.")
-                f.write(piece)
-    with open(path, "rb") as f:
-        if not f.read(1024).lstrip().startswith(b"%PDF"):
-            raise RuntimeError("That link does not give a PDF. For Drive, share it as 'Anyone with the link'.")
-
-def page_part(reader, start, end):
-    writer = PdfWriter()
-    for n in range(start, end):
-        writer.add_page(reader.pages[n])
-    out = io.BytesIO()
-    writer.write(out)
-    return out.getvalue()
-
-def objects(raw):
-    """Every complete JSON object in the reply, even if the list was cut off."""
-    found, pos, dec = [], 0, json.JSONDecoder()
-    while (pos := raw.find("{", pos)) != -1:
-        try:
-            obj, pos = dec.raw_decode(raw, pos)
-            found.append(obj)
-        except json.JSONDecodeError:
-            pos += 1
-    return found
-
-BOOK_PROMPT = (
-    "These are pages of an exam book; read scanned pages too. Return only a JSON list.\n"
-    "1) If the pages contain MCQs, copy every one exactly as printed, in its own language: "
-    '{"no": "12", "question": "...", "options": ["4 strings, without A/B/C/D labels"], "answer": 0, '
-    '"from_key": true, "explanation": "..."}. Leave out a "Not attempted" option. from_key is true only if '
-    "the book itself prints the answer; otherwise solve it and set false.\n"
-    "2) If there are no MCQs but there is study text, write up to 10 exam MCQs using only that text, "
-    'with "no": "", "from_key": false, "made": true.\n'
-    '3) If the pages have an answer key for MCQs, add one object per entry: {"key_no": "12", "key": 0}.\n'
-    "Options are counted from 0. Return [] for covers, contents and blank pages.")
-
-def read_part(data, prompt):
-    for attempt in range(4):
-        try:
-            return objects(pdf_ask(data, prompt))
-        except Exception as e:
-            print(f"book part attempt {attempt + 1}:", str(e)[:200], flush=True)
-            if attempt == 3:
-                raise
-            time.sleep(30 * (attempt + 1))  # the free AI plan limits requests per minute
-
-def add_found(mcqs, found):
-    """Add the new MCQs, then fill in answers from any answer-key pages."""
-    have = {(m["q"], tuple(m["options"])) for m in mcqs}
-    for d in found:
-        try:
-            options = [str(o) for o in d["options"]]
-            question, answer = str(d["question"]).strip(), int(d["answer"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if len(options) == 4 and 0 <= answer < 4 and question and (question, tuple(options)) not in have:
-            have.add((question, tuple(options)))
-            source = "made" if d.get("made") else "key" if d.get("from_key") is True else "ai"
-            mcqs.append({"no": str(d.get("no", "")), "q": question, "options": options, "answer": answer,
-                         "why": str(d.get("explanation", ""))[:600], "source": source})
-    for d in found:
-        if "key_no" in d and str(d.get("key")) in ("0", "1", "2", "3"):
-            for m in mcqs:  # the earliest unkeyed question with this number (numbers restart by chapter)
-                if m["no"] == str(d["key_no"]) and m["source"] == "ai":
-                    m.update(answer=int(d["key"]), source="key", why="")
-                    break
-
-def process_book(chat, name, uid, fetch, kind):
-    path = None
-    try:
-        ident = key(kind + name.lower())
-        old = next((b for b in items(kind) if b["id"] == ident), None)
-        data = old["data"] if old else {"mcqs": [], "uid": uid, "done": 0, "pages": 0}
-        if old and data["uid"] == uid and data["pages"] and data["done"] >= data["pages"]:
-            return tg("sendMessage", chat_id=chat, text=f"{name} is already added. See /{kind}s")
-        if data["uid"] != uid:  # another part of the same book
-            data.update(uid=uid, done=0)
-        handle, path = tempfile.mkstemp(suffix=".pdf")
-        os.close(handle)
-        fetch(path)
-        reader = PdfReader(path)
-        data["pages"] = len(reader.pages)
-        if not old:
-            put_item(kind, name, data)
-        tg("sendMessage", chat_id=chat, text=f"📚 Reading {name}: {data['pages']} pages, "
-           f"{PAGES_PER_PART} at a time, from page {data['done'] + 1}. You can keep using the bot.")
-        size = PAGES_PER_PART
-        while data["done"] < data["pages"]:
-            start = data["done"]
-            end = min(start + size, data["pages"])
-            part = page_part(reader, start, end)
-            if len(part) > 14 << 20:  # too big for one AI request
-                if end - start == 1:
-                    print(f"page {start + 1} too big, skipped", flush=True)
-                    data["done"] = end
-                size = max(1, (end - start) // 2)
-                continue
-            add_found(data["mcqs"], read_part(part, BOOK_PROMPT if kind == "book" else TEST_PROMPT))
-            data["done"], size = end, PAGES_PER_PART
-            if not update_book(ident, data):
-                return  # removed by the user
-            if end % 50 == 0 and end < data["pages"]:
-                tg("sendMessage", chat_id=chat, text=f"{name}: {end}/{data['pages']} pages, {len(data['mcqs'])} MCQs")
-            time.sleep(5)
-        count = Counter(m["source"] for m in data["mcqs"])
-        tg("sendMessage", chat_id=chat, text=f"✅ {name}: {len(data['mcqs'])} MCQs\n"
-           f"{count['key']} with the book's answer key\n{count['ai']} solved by AI (verify)\n"
-           f"{count['made']} " + ("made from the book's text\n\nSend /bookmcq" if kind == "book"
-                                  else "had options added by AI\n\nSend /tests, then /starttest"))
-    except Exception as e:
-        print("book failed:", str(e).replace(TOKEN, "***"), flush=True)
-        tg("sendMessage", chat_id=chat, text=f"Stopped reading {name}: {str(e).replace(TOKEN, '***')[:300]}\n"
-           "Pages already read are saved. Send the same /add{kind} again to continue.")
-    finally:
-        if path:
-            os.remove(path)
-        book_lock.release()
-
-def add_book(chat, text):
-    command, _, rest = text.partition(" ")
-    kind = "test" if command.startswith("/addtest") else "book"
-    rest, doc = rest.strip(), attached["doc"]
-    link = re.search(r"https?://\S+", rest)
-    name = (rest.replace(link.group(0), "") if link else rest).strip(" -:|")
-    if not (doc or link):
-        return tg("sendMessage", chat_id=chat, text=f"Attach the PDF with the caption /add{kind} Name\n"
-                  f"Over 20 MB: /add{kind} Name link (Google Drive link shared with anyone)")
-    name = (name or (doc or {}).get("file_name", "Book").rsplit(".", 1)[0])[:40]
-    if doc and not link and doc.get("file_size", 0) > 20 << 20:
-        return tg("sendMessage", chat_id=chat, text="Telegram lets a bot download only 20 MB. Put the PDF on "
-                  f"Google Drive and send /add{kind} {name} link, or send it in parts with the same name.")
-
-    def fetch(path):
-        if link:
-            return download_book(link.group(0), path)
-        with open(path, "wb") as f:
-            f.write(pdf_bytes(doc))
-
-    if not book_lock.acquire(blocking=False):
-        return tg("sendMessage", chat_id=chat, text="Another book is being read. Send this one after it finishes.")
-    uid = link.group(0) if link else doc["file_unique_id"]
-    threading.Thread(target=process_book, args=(chat, name, uid, fetch, kind), daemon=True).start()
-
-def books_command(chat, text):
-    kind = "test" if text.startswith("/test") else "book"
-    found = items(kind)
-    if not found:
-        return tg("sendMessage", chat_id=chat, text=f"None yet. Attach a PDF with the caption /add{kind} Name")
-    tg("sendMessage", chat_id=chat, reply_markup=tick_buttons(kind, "j" if kind == "test" else "k"),
-       text=("Tick the tests to take, then /starttest:" if kind == "test" else "Tick the books to ask from:")
-       + "\n\n" + "\n".join(f"{b['name']}: {len(b['data']['mcqs'])} questions, "
-                             f"{b['data']['done']}/{b['data']['pages']} pages" for b in found))
-
-def remove_book(chat, text):
-    if text.partition(" ")[2].strip():
-        return remove_item(chat, text)
-    kind = "test" if text.startswith("/removetest") else "book"
-    prefix = "u" if kind == "test" else "z"
-    buttons = [[{"text": "🗑 " + b["name"], "callback_data": f"{prefix}:{b['id']}"}] for b in items(kind)]
-    tg("sendMessage", chat_id=chat, text="Tap one to delete it:" if buttons else "Nothing to remove.",
-       reply_markup={"inline_keyboard": buttons})
-
-def delete_book(chat, ident, kind="book"):
-    hit = [b for b in items(kind) if b["id"] == ident]
-    if hit:
-        remove_item(chat, f"/remove{kind} " + hit[0]["name"])
-
-def book_quiz(chat, count):
-    books = items("book", active_only=True)
-    if not books:
-        return tg("sendMessage", chat_id=chat, text="Tick a book first: /books")
-    recent = {q for q, _ in recent_questions(chat)}
-    pool = {m["q"]: (b["name"], m) for b in books for m in b["data"]["mcqs"] if m["q"] not in recent}
-    if not pool:
-        return tg("sendMessage", chat_id=chat, text="No unasked questions in the ticked books. "
-                                                    "Tick another, or use /revise or /repeat.")
-    notes = {"key": "Answer from the book's key.", "ai": "⚠️ No answer key found: AI's answer, please verify.",
-             "made": "⚠️ AI made this question from the book's text."}
-    questions = []
-    for name, m in random.sample(list(pool.values()), min(count, len(pool))):
-        why = f"{m['why']}\n📖 {name}. {notes[m['source']]}".strip()
-        questions.append((m["q"], list(m["options"]), m["options"][m["answer"]], why, "", "book"))
-    send_questions(chat, questions, count > 1)
-
-def bookmcq_command(chat, text):
-    value = text.partition(" ")[2].strip()
-    book_quiz(chat, min(max(int(value), 1), 10) if value.isdigit() else 1)
-
-# ---------- test series: /addtest, /tests, /removetest, /starttest, /resumetest ----------
-TEST_PROMPT = (
-    "These are pages of an exam test paper; read scanned pages too. Return only a JSON list.\n"
-    "Copy every question in order, exactly as printed, in its own language: "
-    '{"no": "12", "question": "...", "options": ["4 strings, without A/B/C/D labels"], "answer": 0, '
-    '"from_key": true, "explanation": "..."}. Leave out a "Not attempted" option. from_key is true only if '
-    "the paper itself prints the answer; otherwise solve it and set false. If a question has no options, keep "
-    'its wording, add 4 options with one correct, and add "made": true. Do not invent new questions.\n'
-    'If the pages have an answer key, add one object per entry: {"key_no": "12", "key": 0}.\n'
-    "Options are counted from 0. Return [] for covers and blank pages.")
-
-def save_session(chat, state):
-    put_item("session", chat, state)
-
-def load_session(chat):
-    return next((x["data"] for x in items("session") if x["name"] == chat), None)
-
-def current_question(state):
-    """(test id, test data, question) at the current position; None if that test was removed."""
-    test_id, index = state["queue"][state["pos"]]
-    test = next((t for t in items("test") if t["id"] == test_id), None)
-    if not test or index >= len(test["data"]["mcqs"]):
-        return None
-    return test, test["data"]["mcqs"][index]
-
-def solve(m):
-    """Explain the answer. Without a printed key, solve it again and search if the two answers differ."""
-    ask_text = (
-        "Answer this exam MCQ carefully. Return only JSON: {\"answer\": 0, \"why\": \"2 to 4 short sentences\"}. "
-        "answer is the option number counted from 0.\n" + json.dumps(
-            {"question": m["q"], "options": m["options"]}, ensure_ascii=False))
-    try:
-        got = parse_json(summarize_raw(ask_text), "{", "}")
-        second = int(got["answer"])
-        if m["source"] == "key":
-            note = "✅ From the paper's answer key." if second == m["answer"] else \
-                f"⚠️ Paper's key used, but AI thinks it is {'ABCD'[second]}. Please check."
-        elif second == m["answer"]:
-            note = "🤖 AI answer, same result twice. No answer key in the paper."
-        else:
-            try:
-                found = parse_json(grounded(ask_text, [m["q"][:300]]), "{", "}")
-                m["answer"], got = int(found["answer"]), found
-                note = "🔎 AI answer, checked on trusted sites."
-            except Exception as e:
-                print("could not confirm answer:", str(e)[:200], flush=True)
-                note = f"⚠️ AI is unsure ({'ABCD'[m['answer']]} or {'ABCD'[second]}). Please verify."
-                got = {"why": ""}
-        if m["source"] == "made":
-            note += " AI added the options."
-        m["solved"] = f"{str(got.get('why', ''))[:600]}\n{note}".strip()
-    except Exception as e:
-        print("solve failed:", str(e).replace(TOKEN, "***")[:200], flush=True)
-        return (m["why"] + "\n⚠️ Answer not double-checked.").strip()  # tried again next time
-    return m["solved"]
-
-def test_buttons(token):
-    return {"inline_keyboard": [
-        [{"text": l, "callback_data": f"T:{token}:{i}"} for i, l in enumerate("ABCD")],
-        [{"text": "🤷 Show answer", "callback_data": f"T:{token}:9"}],
-        [{"text": "Next ▶", "callback_data": f"N:{token}"}, {"text": "⏹ End test", "callback_data": f"E:{token}"}]]}
-
-def show_question(chat, state):
-    while state["pos"] < len(state["queue"]) and not current_question(state):
-        state["pos"] += 1
-    if state["pos"] >= len(state["queue"]):
-        return finish_test(chat, state)
-    test, m = current_question(state)
-    if "solved" not in m:
-        solve(m)
-        update_book(test["id"], test["data"])
-    state.update(answers={}, revealed=False, token=f"{state['run']}-{state['pos']}")
-    save_session(chat, state)
-    body = (f"📝 {test['name']}  •  Q{state['pos'] + 1}/{len(state['queue'])}\n\n{m['q']}\n\n"
-            + "\n\n".join(f"{l}) {o}" for l, o in zip("ABCD", m["options"])))
-    tg("sendMessage", chat_id=chat, text=body[:4096], reply_markup=test_buttons(state["token"]))
-    log_question(chat, m["q"], m["options"][m["answer"]], m["options"], m.get("solved", m["why"]))
-
-def finish_test(chat, state):
-    total = state["pos"] + bool(state.get("answers"))
-    total = min(total, len(state["queue"]))
-    lines = [f"{name}: ✅ {right}  ❌ {wrong}  ⬜ {max(total - right - wrong, 0)}"
-             for name, right, wrong in state["scores"].values()]
-    state.update(pos=len(state["queue"]), token="")
-    save_session(chat, state)
-    tg("sendMessage", chat_id=chat, text=f"🏁 Test over. Questions asked: {total}\n\n"
-       + ("\n".join(lines) or "No answers given."))
-
-def test_tap(cb, chat):
-    def toast(text="", alert=False):
-        tg("answerCallbackQuery", callback_query_id=cb["id"], text=text[:200], show_alert=alert)
-    kind, token, *rest = cb["data"].split(":")
-    state = load_session(chat)
-    if not state or state.get("token") != token:
-        return toast("That question is closed. /resumetest shows the current one.")
-    found = current_question(state)
-    if kind == "E":
-        toast()
-        return finish_test(chat, state)
-    if kind == "N" or not found:
-        toast()
-        state["pos"] += 1
-        return show_question(chat, state)
-    test, m = found
-    user, choice = str(cb["from"]["id"]), int(rest[0])
-    if user in state["answers"]:
-        return toast("You already answered this one.")
-    state["answers"][user] = choice
-    score = state["scores"].setdefault(user, [cb["from"].get("first_name", "")[:15], 0, 0])
-    right = choice == m["answer"]
-    if choice != 9:  # 9 = show answer, counted as not attempted
-        score[1 if right else 2] += 1
-    toast("✅ Correct!" if right else "Answer is below." if choice == 9 else "❌ Wrong. Answer is below.")
-    if not right and not state["revealed"]:
-        state["revealed"] = True
-        tg("sendMessage", chat_id=chat, parse_mode="HTML",
-           reply_parameters={"message_id": cb["message"]["message_id"]},
-           text=f"<b>Correct answer: {'ABCD'[m['answer']]}) {html.escape(m['options'][m['answer']])}</b>\n\n"
-                f"{html.escape(m.get('solved', m['why']))}")
-    save_session(chat, state)
-
-def start_test(chat, text):
-    chosen = items("test", active_only=True)
-    queue = [[t["id"], i] for t in chosen for i in range(len(t["data"]["mcqs"]))]
-    if not queue:
-        return tg("sendMessage", chat_id=chat, text="Tick a test first: /tests")
-    tg("sendMessage", chat_id=chat, text="Starting: " + ", ".join(t["name"] for t in chosen)
-       + f"\n{len(queue)} questions. Stop any time and continue with /resumetest.")
-    show_question(chat, {"queue": queue, "pos": 0, "scores": {}, "run": str(int(time.time()))})
-
-def resume_test(chat, text):
-    state = load_session(chat)
-    if not state or state["pos"] >= len(state["queue"]):
-        return tg("sendMessage", chat_id=chat, text="No unfinished test. Send /starttest")
-    show_question(chat, state)
-
-COMMANDS = {"/addsite": add_site, "/sites": sites_command, "/removesite": remove_item, "/syllabus": syllabus_command, "/removesyllabus": remove_item, "/exammcq": exam_command, "/latest": latest_command, "/addbook": add_book, "/books": books_command, "/removebook": remove_book, "/bookmcq": bookmcq_command, "/addtest": add_book, "/tests": books_command, "/removetest": remove_book, "/starttest": start_test, "/resumetest": resume_test, "/read": read_command, "/repeat": set_repeat, "/revise": revise_command, "/exam": set_exam, "/schemes": schemes_command, "/refresh": schemes_command, "/learn": learn_command, "/lang": set_language, "/level": set_level, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
+COMMANDS = {"/learn": learn_command, "/lang": set_language, "/level": set_level, "/upsc": toggle_upsc, "/reset": reset_command, "/day": day_command, "/days": days_command, "/appointments": appointments_command, "/scheme": scheme_command}
 
 PDF_SCHEMA = {"type": "ARRAY", "items": {"type": "OBJECT",
     "properties": {"title": {"type": "STRING"}, "page": {"type": "INTEGER"},
@@ -2148,13 +1090,13 @@ def commands():
                 m = u.get("message") or {}
                 chat, text = str(m.get("chat", {}).get("id")), m.get("text", "")
                 doc = m.get("document") or {}
-                caption = m.get("caption", "")
-                is_command = caption.startswith(("/read", "/syllabus", "/addsite", "/addbook", "/addtest"))  # other PDFs are ignored
-                source = doc or (m.get("reply_to_message") or {}).get("document") or {}
-                attached["doc"] = source if source.get("mime_type") == "application/pdf" else None
-                if is_command:
-                    text = caption
-                if text.startswith("/id"):
+                if doc.get("mime_type") == "application/pdf" and chat in CHATS:
+                    try:
+                        pakshik(chat, doc)
+                    except Exception as e:
+                        print("pdf failed:", str(e).replace(TOKEN, "***"), flush=True)
+                        tg("sendMessage", chat_id=chat, text="Couldn't process that PDF. Check the Render log.")
+                elif text.startswith("/id"):
                     tg("sendMessage", chat_id=chat, text=chat)
                 elif text.startswith(("/quiz5", "/mcq")) and chat in CHATS:
                     quiz_command(chat, text)
@@ -2164,7 +1106,7 @@ def commands():
                     show_saved(chat)
                 elif text.startswith(("/help", "/start")):
                     tg("sendMessage", chat_id=chat, text="/now - fetch updates\n/mcq [topic] - practice\n/quiz5 [topic] - 5 MCQs\n/learn - teach a topic\n"
-                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/exam - gpsc, gsssb, upsc or mixed style\n/schemes - scheme database\n/refresh - reload schemes\n/repeat - hours before a repeat\n/revise - redo past MCQs\n/addsite - add your source\n/sites - tick sources\n/removesite - delete a source\n/syllabus - add or tick syllabus\n/removesyllabus - delete syllabus\n/exammcq - MCQ from syllabus\n/latest - MCQ from channel posts\n/read - notes from a PDF\n/addbook - add a book\n/books - tick books\n/removebook - delete a book\n/bookmcq - MCQ from ticked books\n/addtest - add a test paper\n/tests - tick tests\n/removetest - delete a test\n/starttest - take ticked tests\n/resumetest - continue test\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
+                       "/range - notes by date\n/days - important days\n/day - one day with theme\n/lang - language\n/level - MCQ difficulty 1-7\n/upsc - UPSC mode on/off\n/reset - fresh start\n/appointments - appointments\n/scheme - next scheme\n/saved - bookmarks\n/id - chat ID")
                 elif text.startswith("/redo") and chat in CHATS:
                     if DB: db("DELETE FROM seen WHERE link NOT IN (SELECT link FROM notes)")
                     else: memory_seen.intersection_update(memory_notes)
@@ -2196,11 +1138,8 @@ if __name__ == "__main__":
         if row: language.update(code=list(LANGS)[row[0]], chosen=True)
         row = db("SELECT value FROM state WHERE name='level'")
         if row: level["value"] = row[0]
-        row = db("SELECT value FROM state WHERE name='exam'")
-        if row: exam["value"] = list(EXAMS)[row[0]]
-        row = db("SELECT value FROM state WHERE name='gap'")
-        if row: gap["value"] = row[0]
-    threading.Thread(target=load_schemes, daemon=True).start()
+        row = db("SELECT value FROM state WHERE name='upsc'")
+        if row: upsc["on"] = bool(row[0])
     server = HTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Health)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     threading.Thread(target=scheduler, daemon=True).start()
